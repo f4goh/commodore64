@@ -1,0 +1,1505 @@
+// EMUL8R BASIC: lexer and parser. Source text -> program tree.
+// Capitals don't matter; statements end at a new line or ':'; comments start
+// with ' or rem. Errors are thrown as UBError with a line and column.
+
+export class UBError extends Error {
+  /** in a project: which script (its index in the project's list); line is then that script's own line */
+  script;
+  /** in an included assembler file: where (line is then the include line's) */
+  inFile;
+  constructor(message, line, col) { super(message); }
+}
+
+/** Between the scripts of a project when they're compiled together: nothing (a loop, an if) can run across it. */
+export const SCRIPT_BREAK = '\f';
+
+// ------------------------------------------------------------------ lexer
+
+
+const OPS2 = ['<=', '>=', '<>', '<<', '>>'];
+
+/** What to write instead of a character the language doesn't have. */
+function charHint(two){
+  const c = two[0];
+  if (two === '!=') return '. For "is not equal to" write <>';
+  if (/^&h/i.test(two)) return '. Hex numbers start with $: $D020';
+  if ('\u201c\u201d\u201e'.includes(c)) return '. Text goes in plain quotes: "HELLO"';
+  if (c === '&') return '. Write and';
+  if (c === '|') return '. Write or';
+  if (c === '!') return '. Write not';
+  if (c === '{' || c === '}') return '. Blocks have no brackets: they finish with a word, like next or end if';
+  return '';
+}
+
+export function lex(src){
+  const out= [];
+  let i = 0, line = 1, lineStart = 0;
+  const col = () => i - lineStart + 1;
+  while (i < src.length) {
+    const c = src[i];
+    if (c === '\n') { out.push({ t: 'nl', v: '\n', line, col: col() }); i++; line++; lineStart = i; continue; }
+    // the start of the next script in a project: the end of this one (blocks left open are reported there)
+    if (c === SCRIPT_BREAK) { out.push({ t: 'nl', v: '\n', line, col: col() }, { t: 'eof', v: '', line, col: col() }); i++; continue; }
+    if (c === ' ' || c === '\t' || c === '\r') { i++; continue; }
+    // comments: ' or // anywhere, ; as the first thing on a line (elsewhere ; joins things in print)
+    if (c === "'" || (c === '/' && src[i + 1] === '/') || (c === ';' && !src.slice(lineStart, i).trim())) {
+      while (i < src.length && src[i] !== '\n' && src[i] !== SCRIPT_BREAK) i++;
+      continue;
+    }
+    const start = col();
+    if (/[0-9]/.test(c)) {
+      const hex = /^0x([0-9a-f]+)/i.exec(src.slice(i, i + 12));
+      if (hex) throw new UBError(`Hex numbers start with $ here: write $${hex[1].toUpperCase()}`, line, start);
+      let j = i;
+      while (j < src.length && /[0-9]/.test(src[j])) j++;
+      if (src[j] === '.' && /[0-9]/.test(src[j + 1] ?? '')) {
+        let k = j + 1;
+        while (k < src.length && /[0-9]/.test(src[k])) k++;
+        const f = parseFloat(src.slice(i, k));
+        out.push({ t: 'num', v: Math.trunc(f), fx: Math.round(f * 256), line, col: start }); i = k; continue;
+      }
+      out.push({ t: 'num', v: parseInt(src.slice(i, j), 10), line, col: start }); i = j; continue;
+    }
+    if (c === '$' || c === '%') {
+      const re = c === '$' ? /[0-9a-f]/i : /[01]/;
+      let j = i + 1;
+      while (j < src.length && re.test(src[j])) j++;
+      if (j === i + 1) throw new UBError(c === '$' ? 'Expected hex digits after $' : 'Expected binary digits after %', line, start);
+      out.push({ t: 'num', v: parseInt(src.slice(i + 1, j), c === '$' ? 16 : 2), line, col: start }); i = j; continue;
+    }
+    if (c === '"') {
+      let j = i + 1;
+      while (j < src.length && src[j] !== '"' && src[j] !== '\n' && src[j] !== SCRIPT_BREAK) j++;
+      if (src[j] !== '"') throw new UBError('This text is missing its closing "', line, start);
+      out.push({ t: 'str', v: src.slice(i + 1, j), line, col: start }); i = j + 1; continue;
+    }
+    if (/[a-z_]/i.test(c)) {
+      let j = i;
+      while (j < src.length && /[a-z0-9_]/i.test(src[j])) j++;
+      if (src[j] === '$') j++;
+      const word = src.slice(i, j).toLowerCase();
+      i = j;
+      if (word === 'rem') { while (i < src.length && src[i] !== '\n' && src[i] !== SCRIPT_BREAK) i++; continue; }
+      out.push({ t: 'id', v: word, line, col: start }); continue;
+    }
+    const two = src.slice(i, i + 2);
+    if (OPS2.includes(two)) { out.push({ t: 'op', v: two, line, col: start }); i += 2; continue; }
+    if ('+-*/(),;:=<>'.includes(c)) { out.push({ t: 'op', v: c, line, col: start }); i++; continue; }
+    throw new UBError(`Unexpected character "${c}"${charHint(two)}`, line, start);
+  }
+  out.push({ t: 'nl', v: '\n', line, col: col() });
+  out.push({ t: 'eof', v: '', line, col: col() });
+  return out;
+}
+
+// ------------------------------------------------------------------ tree
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+/** lib: part of the built-in library (written in EMUL8R BASIC), not the user's program */
+
+
+
+import { EFFECT_NAMES, parseNote } from './sound-rt.js';
+
+// ------------------------------------------------------------------ names
+
+/** the Ultimate's case and keyboard lights: what its menu calls their colours and patterns */
+export const LIGHT_COLOURS = ['Red', 'Scarlet', 'Orange', 'Amber', 'Yellow', 'Lemon-Lime', 'Chartreuse', 'Lime', 'Green', 'Jade', 'Spring Green', 'Aquamarine', 'Cyan',
+  'Deep Sky Blue', 'Azure', 'Royal Blue', 'Blue', 'Indigo', 'Violet', 'Purple', 'Magenta', 'Fuchsia', 'Rose', 'Cerise', 'White'];
+export const LIGHT_MODES = ['Off', 'SID Music', 'Rainbow', 'Rainbow Sparkle', 'Default'];
+/** where a program's settings go on their way in (/Temp is the Ultimate's RAM disk: gone when it is switched off) */
+const SETTINGS_FILE = '/Temp/uci_config.cfg';
+
+export const COLOURS= {
+  black: 0, white: 1, red: 2, cyan: 3, purple: 4, green: 5, blue: 6, yellow: 7, orange: 8, brown: 9,
+  light_red: 10, dark_grey: 11, grey: 12, light_green: 13, light_blue: 14, light_grey: 15,
+};
+
+/** Built-in functions and how many values they take (-1 = any). */
+export const BUILTINS= {
+  abs: [1, 1], sgn: [1, 1], min: [2, 2], max: [2, 2], hi: [1, 1], lo: [1, 1], peek: [1, 1], peekw: [1, 1],
+  rnd: [1, 1], random: [2, 2], chance: [1, 1], choose: [1, 255], keydown: [1, 1],
+  char: [2, 2], charcolour: [2, 2], charcolor: [2, 2], point: [2, 2], paddle: [1, 1],
+  // text
+  len: [1, 1], val: [1, 1], asc: [1, 1], instr: [2, 2], 'left$': [2, 2], 'right$': [2, 2], 'mid$': [2, 3], 'str$': [1, 1], 'chr$': [1, 1],
+};
+
+/** Built-in functions that give text. */
+export const TEXT_BUILTINS = new Set(['left$', 'right$', 'mid$', 'str$', 'chr$']);
+
+/** Functions that give way to a program's own function or list of the same name (they came later). */
+export const LATER_FUNCS= { sqr: [1, 1], sin: [1, 2], cos: [1, 2], distance: [4, 4], limit: [3, 3], 'digits$': [2, 2], 'repeat$': [2, 2] };
+
+/** Commands that give way to a program's own procedure of the same name. */
+export const LATER_WORDS = new Set(['data', 'read', 'restore', 'swap', 'shuffle', 'increase', 'decrease', 'draw']);
+
+/** Values read without brackets. */
+export const READINGS = ['raster', 'timer'];
+
+/** Named values with a prefix: W_ waveforms, F_ filter types, E_ sprite edge rules, K_ keys (their PETSCII code). */
+export const NAMED= {
+  w_triangle: 16, w_saw: 32, w_sawtooth: 32, w_pulse: 64, w_noise: 128,
+  f_lowpass: 1, f_bandpass: 2, f_highpass: 4,
+  e_none: 0, e_stop: 1, e_wrap: 2, e_bounce: 3, e_hide: 4,
+  k_space: 32, k_return: 13, k_f1: 133, k_f3: 134, k_f5: 135, k_f7: 136, k_f2: 137, k_f4: 138, k_f6: 139, k_f8: 140,
+  k_up: 145, k_down: 17, k_left: 157, k_right: 29, k_delete: 20, k_home: 19, k_stop: 3,
+  k_plus: 43, k_minus: 45, k_comma: 44, k_period: 46, k_colon: 58, k_semicolon: 59, k_equals: 61, k_at: 64,
+  m_text: 0, m_multicolour_text: 1, m_multicolor_text: 1, m_extended: 2, m_bitmap: 3, m_multicolour_bitmap: 4, m_multicolor_bitmap: 4,
+  k_star: 42, k_slash: 47, k_pound: 92, k_arrow_left: 95, k_arrow_up: 94,
+  // only for keydown(): keys that never arrive as a character
+  k_shift: 256, k_ctrl: 257, k_commodore: 258,
+};
+for (let c = 65; c <= 90; c++) NAMED['k_' + String.fromCharCode(c + 32)] = c;
+for (let d = 0; d <= 9; d++) NAMED['k_' + d] = 48 + d;
+
+/** Words that can't be variable names. */
+export const RESERVED = new Set([
+  'if', 'then', 'else', 'elseif', 'end', 'endif', 'for', 'to', 'step', 'next', 'repeat', 'until', 'while', 'wend', 'forever',
+  'exit', 'continue', 'select', 'case', 'goto', 'gosub', 'return', 'label', 'procedure', 'function', 'call', 'print',
+  'cls', 'border', 'background', 'ink', 'poke', 'pokew', 'wait', 'randomize', 'dim', 'const', 'shared',
+  'and', 'or', 'xor', 'not', 'mod', 'rem', 'sprite', 'move', 'animate', 'joy', 'key', 'include',
+  'volume', 'voice', 'play', 'sound', 'filter', 'input', ...Object.keys(BUILTINS), ...READINGS,
+]);
+
+/** Command words that still work as variable names (a command when not followed by = or "("). */
+export const COMMAND_WORDS = new Set(['fill', 'reverse', 'screen', 'shift', 'charset', 'mode', 'pen', 'plot', 'unplot', 'line', 'box', 'filled', 'circle',
+  'bitmap', 'scroll', 'columns', 'rows', 'reset', 'copy', 'sys', 'mouse',
+  'load', 'save', 'directory', 'disk', 'speed', 'badlines', 'reu', 'breakpoint', 'watch', 'debug', 'ultimate', 'palette']);
+
+// ------------------------------------------------------------------ parser
+
+ // 'end if', 'next', 'until', 'else', 'case', ...
+
+export function parse(src){
+  // sprite define blocks hold picture rows, not commands: take them out (keeping the line numbers)
+  // Windows line ends go first: . in a regex stops at \r, so comments in these blocks would stay in
+  const lines = src.replace(/\r\n/g, '\n').split('\n');
+  const defs = new Map();
+  for (let i = 0; i < lines.length; i++) {
+    if (!/^\s*sprite\s+define\b/i.test(lines[i])) continue;
+    const rows= [];
+    let j = i + 1;
+    for (; j < lines.length && !/^\s*end\s+define\b/i.test(lines[j]) && !lines[j].includes(SCRIPT_BREAK); j++) {
+      const row = lines[j].replace(/(\/\/|').*$/, '').trim();
+      if (row && !row.startsWith(';')) rows.push({ text: row, line: j + 1 });
+      lines[j] = '';
+    }
+    defs.set(i + 1, rows);
+    i = j;
+  }
+  // asm blocks: the same
+  for (let i = 0; i < lines.length; i++) {
+    if (!/^\s*asm\s*(('|\/\/|;).*)?$/i.test(lines[i])) continue;
+    const rows= [];
+    let j = i + 1;
+    for (; j < lines.length && !/^\s*end\s+asm\b/i.test(lines[j]) && !lines[j].includes(SCRIPT_BREAK); j++) { rows.push({ text: lines[j], line: j + 1 }); lines[j] = ''; }
+    lines[i] = 'asm';
+    defs.set(i + 1, rows);
+    i = j;
+  }
+  const toks = lex(lines.join('\n'));
+  return new Parser(toks, defs, constants(toks, defs)).program();
+}
+
+/** All the constants first, so one can be used before the line that makes it (or in another script). */
+function constants(toks, defs){
+  const consts = new Map();
+  const starts= [];
+  for (let i = 0; i < toks.length; i++) {
+    const prev = toks[i - 1];
+    if (toks[i].t === 'id' && toks[i].v === 'const' && (!prev || prev.t === 'nl' || prev.t === 'eof' || (prev.t === 'op' && prev.v === ':'))) starts.push(i);
+  }
+  // a constant made from another one that comes later: go round again
+  for (let round = 0; round < 8 && starts.length; round++) {
+    const before = consts.size;
+    for (let k = starts.length - 1; k >= 0; k--) {
+      try { new Parser(toks, defs, consts).constAt(starts[k]); starts.splice(k, 1); } catch { /* not yet (or a mistake: the real pass reports it) */ }
+    }
+    if (consts.size === before) break;
+  }
+  return consts;
+}
+
+/** "....##.." rows (hires: . off, anything else on, up to 24 wide) or ".1223.." rows
+ *  (multicolour: 1 = sprite colour1, 2 = the sprite's own colour, 3 = sprite colour2, up to 12 wide) -> 63 bytes. */
+export function spriteRows(rows, defLine){
+  if (rows.length > 21) throw new UBError(`A sprite has at most 21 rows, this one has ${rows.length}`, rows[21].line, 1);
+  if (!rows.length) throw new UBError('This sprite has no rows: draw it with . and # between "sprite define" and "end define"', defLine, 1);
+  const mc = rows.some((r) => /[123]/.test(r.text));
+  const out = new Array(63).fill(0);
+  rows.forEach((r, y) => {
+    const t = r.text.replace(/\s+/g, '');
+    if (mc) {
+      if (t.length > 12) throw new UBError(`A multicolour sprite row is at most 12 wide (each pixel is double width); this one is ${t.length}`, r.line, 1);
+      if (/[^.0123]/.test(t)) throw new UBError('Multicolour rows use . (or 0) for see-through, 1 for sprite colour1, 2 for the sprite\'s colour, 3 for sprite colour2', r.line, 1);
+      for (let x = 0; x < t.length; x++) {
+        const v = t[x] === '.' ? 0 : +t[x];
+        out[y * 3 + (x >> 2)] |= v << (6 - 2 * (x & 3));
+      }
+    } else {
+      if (t.length > 24) throw new UBError(`A sprite row is at most 24 wide; this one is ${t.length}`, r.line, 1);
+      for (let x = 0; x < t.length; x++) if (t[x] !== '.' && t[x] !== '0') out[y * 3 + (x >> 3)] |= 0x80 >> (x & 7);
+    }
+  });
+  return out;
+}
+
+class Parser {
+  p = 0;
+  routines= [];
+  codeAt;
+  sid2;
+  screenAt;
+  statements = 0;
+  inRoutine= null;
+  /** the program's own procedures and functions, wherever they are */
+  own = new Set();
+
+  constructor(toks, defs = new Map(), consts = new Map()) { this.toks = toks; this.defs = defs; this.consts = consts;
+    toks.forEach((t, i) => { if (t.t === 'id' && (t.v === 'procedure' || t.v === 'function')) { const n = toks[i + 1]; if (n?.t === 'id') this.own.add(n.v); } });
+  }
+
+  /** read just the "const" statement at token i (for the first pass) */
+  constAt(i){ this.p = i; this.statement(); }
+
+  // --- token helpers
+  get tok(){ return this.toks[this.p]; }
+  /** the current token's kind (a method, so TypeScript doesn't narrow it across p++) */
+  kind(){ return this.toks[this.p].t; }
+  peek(n = 1){ return this.toks[Math.min(this.p + n, this.toks.length - 1)]; }
+  next(){ return this.toks[this.p++]; }
+  isId(v, t= this.tok){ return t.t === 'id' && (v === undefined || t.v === v); }
+  isOp(v, t= this.tok){ return t.t === 'op' && t.v === v; }
+  atEol(){ return this.kind() === 'nl' || this.kind() === 'eof' || this.isOp(':'); }
+  err(msg, t= this.tok){ throw new UBError(msg, t.line, t.col); }
+  desc(t){
+    return t.t === 'nl' ? 'the end of the line' : t.t === 'eof' ? 'the end of the program' : t.t === 'str' ? `"${t.v}"` : `"${t.v}"`;
+  }
+  expectOp(v, what){
+    if (!this.isOp(v)) this.err(`Expected ${what ?? `"${v}"`} but found ${this.desc(this.tok)}`);
+    this.p++;
+  }
+  acceptOp(v){ if (this.isOp(v)) { this.p++; return true; } return false; }
+  acceptId(v){ if (this.isId(v)) { this.p++; return true; } return false; }
+  expectId(v, what){
+    if (!this.isId(v)) this.err(`Expected ${what ?? `"${v}"`} but found ${this.desc(this.tok)}`);
+    this.p++;
+  }
+  name(what){
+    const t = this.tok;
+    if (t.t !== 'id') this.err(`Expected ${what} but found ${this.desc(t)}`);
+    if (RESERVED.has(t.v)) this.err(`"${t.v}" is a command word, so it can't be used as ${what}`);
+    if (t.v.startsWith('c_')) this.err(`Names starting with C_ are colours, so "${t.v}" can't be used as ${what}`);
+    if (NAMED[t.v] !== undefined) this.err(`"${t.v.toUpperCase()}" is a named value, so it can't be used as ${what}`);
+    this.p++;
+    return t ;
+  }
+  /** a name that may be a command word too: assembler files have labels like play and wait */
+  anyName(what){ return this.tok.t === 'id' ? this.next() : this.name(what); }
+  skipNewlines(){ while (this.kind() === 'nl' || this.isOp(':')) this.p++; }
+  /**
+   * ultimate setting "group", "name", value / ultimate lights "Green": write a settings file on the
+   * Ultimate's RAM disk (DOS target: open, write, close), then load it (control target $50).
+   */
+  ultimateSetting(at){
+    const num = (v)=> ({ ...at, k: 'num', v });
+    const raw = (v)=> ({ ...at, k: 'str', v, raw: true });
+    const quoted = (what)=> {
+      const t = this.tok;
+      if (t.t !== 'str') this.err(`Expected ${what} in quotes, written as in the Ultimate's menu: ultimate setting "LED Strip Settings", "Strip Intensity", 20`);
+      if (/[\[\]=]/.test(t.v)) this.err(`${what[0].toUpperCase() + what.slice(1)} can't have [, ] or = in it`);
+      this.p++;
+      return t.v;
+    };
+    const lights = this.isId('lights', this.peek());
+    this.p += 2;
+    const text= [];
+    if (lights) {
+      const t = this.tok;
+      if (t.t !== 'str') this.err(`Expected a colour or pattern in quotes: ultimate lights "Green"`);
+      const same = (x) => x.toLowerCase() === t.v.trim().toLowerCase();
+      const colour = LIGHT_COLOURS.find(same), mode = LIGHT_MODES.find(same);
+      if (!colour && !mode) this.err(`The Ultimate's lights have no "${t.v}". Colours: ${LIGHT_COLOURS.join(', ')}. Patterns: ${LIGHT_MODES.join(', ')}`);
+      this.p++;
+      const set = colour ? `LedStrip Mode=Fixed Color\nFixed Color=${colour}\n` : `LedStrip Mode=${mode}\n`;
+      for (const group of ['LED Strip Settings', 'Keyboard Lighting']) text.push([raw(`[${group}]\n`)], [raw(set)]);
+    } else {
+      const group = quoted('the group'); this.expectOp(',', '"," and the setting\'s name');
+      const name = quoted('the setting\'s name'); this.expectOp(',', '"," and the new value');
+      text.push([raw(`[${group}]\n`)]);
+      if (this.tok.t === 'str') text.push([raw(`${name}=`), raw(quoted('the value')), num(10)]);
+      else {
+        const e = this.expr(true);
+        if (e.k === 'str' || (e.k === 'var' && e.name.endsWith('$')) || (e.k === 'call' && e.name.endsWith('$'))) {
+          this.err('The value is text in quotes, or a number (a text variable has no small letters, and the Ultimate wants them)', this.toks[this.p - 1]);
+        }
+        text.push([raw(`${name}=`), { ...at, k: 'call', name: 'str$', args: [e] }, num(10)]);
+      }
+    }
+    return { ...at, k: 'ultimate', items: [num(4), num(0x50)], first: [
+      // the 0 ends the name: firmware 1.2.1 reads on into what an earlier, longer command left behind.
+      // Loading without a name takes this same file
+      [num(1), num(2), num(0x0a), raw(SETTINGS_FILE), num(0)],
+      // the write command has two bytes of filler before the data
+      ...text.map((x) => [num(1), num(5), num(0), num(0), ...x]),
+      [num(1), num(3)]] };
+  }
+
+  endStatement(){
+    if (this.atEol()) return;
+    const prev = this.toks[this.p - 1];
+    const hint = prev && this.isId('end', prev) && this.isId('for') ? '. A for loop finishes with next' : '';
+    this.err(`Didn't expect ${this.desc(this.tok)} here${hint}`);
+  }
+  pos(t= this.tok){ return { line: t.line, col: t.col }; }
+
+  // --- program
+  program(){
+    const main= [];
+    for (;;) {
+      main.push(...this.block([]));
+      if (this.tok.t !== 'eof') this.err(`Didn't expect ${this.desc(this.tok)} here`);
+      // a project: the next script follows
+      if (this.p >= this.toks.length - 1) break;
+      this.p++;
+    }
+    return { main, routines: this.routines, codeAt: this.codeAt, sid2: this.sid2, screenAt: this.screenAt };
+  }
+
+  /** Is the next thing one of these block enders? ('end x' is two words.) */
+  atEnder(enders){
+    const t = this.tok;
+    if (t.t !== 'id') return null;
+    for (const e of enders) {
+      const [a, b] = e.split(' ');
+      if (t.v !== a) continue;
+      if (!b) return e;
+      if (this.isId(b, this.peek())) return e;
+    }
+    // single-word spellings
+    const alias= { endif: 'end if', wend: 'end while', elseif: 'else' };
+    if (alias[t.v] && enders.includes(alias[t.v])) return alias[t.v];
+    return null;
+  }
+
+  block(enders){
+    const out= [];
+    for (;;) {
+      this.skipNewlines();
+      if (this.kind() === 'eof') {
+        if (enders.length) this.err(`This block is missing its "${enders[enders.length - 1]}"`);
+        return out;
+      }
+      if (this.atEnder(enders)) return out;
+      // a stray ender, e.g. "next" with no "for"
+      const stray = this.atEnder(['end if', 'end while', 'end repeat', 'end forever', 'end select', 'end function', 'end procedure', 'next', 'until', 'else', 'case']);
+      if (stray) this.err(`"${stray}" without a matching start`);
+      const s = this.statement();
+      if (s) out.push(s);
+      if (!this.atEol() && this.tok.t !== 'eof') this.endStatement();
+    }
+  }
+
+  statement(){
+    this.statements++;
+    const t = this.tok;
+    const at = this.pos(t);
+    if (t.t === 'num') this.err(`A line can't start with ${this.desc(t)}. Lines have no numbers here: to jump, write label again and goto again`);
+    if (t.t !== 'id') this.err(`A line can't start with ${this.desc(t)}`);
+    const w = t.v;
+    switch (w) {
+      case 'print': this.p++; return { ...at, ...this.print() };
+      case 'cls': this.p++; return { ...at, k: 'cls' };
+      case 'border': case 'ink': {
+        this.p++; this.acceptOp('=');
+        return { ...at, k: 'reg', which: w, e: this.expr() };
+      }
+      case 'background': {
+        this.p++;
+        let idx;
+        if (this.acceptOp('(')) { idx = this.expr(); this.expectOp(')'); }
+        this.acceptOp('=');
+        return { ...at, k: 'reg', which: 'background', idx, e: this.expr() };
+      }
+      case 'if': this.p++; return { ...this.ifStmt(), ...at };
+      case 'for': {
+        this.p++;
+        const v = this.target();
+        this.expectOp('=', '"=" after the loop variable');
+        const from = this.expr();
+        this.expectId('to');
+        const to = this.expr();
+        const step = this.acceptId('step') ? this.expr() : undefined;
+        const body = this.block(['next']);
+        const endLine = this.tok.line;
+        this.p++; // next
+        if (this.kind() === 'id' && !this.atEol()) {
+          if (this.tok.v !== v.name) this.err(`This "next" is for "${this.tok.v}", but the loop is for "${v.name}"`);
+          this.p++;
+        }
+        return { ...at, endLine, k: 'for', v, from, to, step, body };
+      }
+      case 'repeat': {
+        this.p++;
+        if (this.atEol()) {
+          const body = this.block(['until']);
+          const endLine = this.tok.line;
+          this.p++;
+          return { ...at, endLine, k: 'repeatUntil', body, cond: this.expr() };
+        }
+        const count = this.expr();
+        this.acceptId('times');
+        if (this.acceptOp(':') && !(this.kind() === 'nl')) {
+          // one-line form: repeat 3: a: b
+          const body= [];
+          while (!(this.kind() === 'nl' || this.kind() === 'eof')) {
+            if (this.atEnder(['end repeat'])) { this.p += 2; break; }
+            const s = this.statement(); if (s) body.push(s);
+            if (!this.acceptOp(':')) break;
+          }
+          return { ...at, k: 'repeatN', count, body };
+        }
+        const body = this.block(['end repeat']);
+        const endLine = this.tok.line;
+        this.p += 2;
+        return { ...at, endLine, k: 'repeatN', count, body };
+      }
+      case 'while': {
+        this.p++;
+        const cond = this.expr();
+        const body = this.block(['end while']);
+        const endLine = this.tok.line;
+        this.p += this.isId('wend') ? 1 : 2;
+        return { ...at, endLine, k: 'while', cond, body };
+      }
+      case 'forever': {
+        this.p++;
+        const body = this.block(['end forever']);
+        const endLine = this.tok.line;
+        this.p += 2;
+        return { ...at, endLine, k: 'forever', body };
+      }
+      case 'code':
+        if (this.isId('at', this.peek())) {
+          if (this.statements > 1 || this.inRoutine) this.err('"code at" must be the first line of the program (before any other command)');
+          this.p += 2;
+          this.codeAt = { ...at, addr: this.constExpr('the code address') & 0xffff };
+          return null;
+        }
+        break;
+      case 'screen':
+        if (this.isId('at', this.peek())) {
+          if (this.inRoutine) this.err('"screen at" goes in the main program, not in a procedure or function');
+          if (this.screenAt) this.err('The screen\'s address is already set ("screen at" once per program)');
+          this.p += 2;
+          const v = this.constExpr('the screen address') & 0xffff;
+          const ok = (v & 0x3ff) === 0 && ((v >= 0x0400 && v <= 0x0c00) || (v >= 0x2000 && v <= 0x3c00));
+          if (!ok) this.err('The screen goes at $0400, $0800 or $0C00, or $2000-$3C00, in steps of $0400 ($1000-$1FFF is where the VIC-II sees the character ROM)');
+          this.screenAt = { ...at, addr: v };
+          return null;
+        }
+        break;
+      case 'sid2':
+        if (this.isId('at', this.peek())) {
+          if (this.inRoutine) this.err('"sid2 at" goes in the main program, not in a procedure or function');
+          if (this.sid2) this.err('The second SID\'s address is already set ("sid2 at" once per program)');
+          this.p += 2;
+          const v = this.constExpr('the second SID\'s address') & 0xffff;
+          const ok = (v & 0x1f) === 0 && ((v >= 0xd420 && v <= 0xd7e0) || (v >= 0xde00 && v <= 0xdfe0));
+          if (!ok) this.err('The second SID goes at $D420-$D7E0 or $DE00-$DFE0, in steps of $20 (most often $D420, $D500 or $DE00)');
+          this.sid2 = { ...at, addr: v };
+          return null;
+        }
+        break;
+      case 'exit': this.p++; return { ...at, k: 'exit' };
+      case 'continue': this.p++; return { ...at, k: 'continue' };
+      case 'select': {
+        this.p++;
+        this.acceptId('case');
+        const e = this.expr();
+        const cases= [];
+        let els;
+        this.skipNewlines();
+        while (this.isId('case')) {
+          this.p++;
+          if (this.acceptId('else')) { els = this.block(['end select']); break; }
+          const one = ()=> {
+            const l = this.expr(), t = this.tok;
+            return this.acceptId('to') ? { ...this.pos(t), k: 'bin', op: 'to', l, r: this.expr() } : l;
+          };
+          const values = [one()];
+          while (this.acceptOp(',')) values.push(one());
+          cases.push({ values, body: this.block(['case', 'end select']) });
+        }
+        if (!this.atEnder(['end select'])) this.err('Expected "case" or "end select"');
+        this.p += 2;
+        return { ...at, k: 'select', e, cases, else: els };
+      }
+      case 'label': {
+        this.p++;
+        const n = this.name('a label name');
+        this.acceptOp(':');
+        return { ...at, k: 'label', name: n.v };
+      }
+      case 'goto': case 'gosub': {
+        this.p++;
+        const n = this.name('a label name');
+        return { ...at, k: w, name: n.v };
+      }
+      case 'return': {
+        this.p++;
+        if (this.atEol()) return { ...at, k: 'return' };
+        if (!this.inRoutine?.isFunction) this.err('Only a function can return a value');
+        return { ...at, k: 'return', e: this.expr() };
+      }
+      case 'call': {
+        this.p++;
+        const n = this.anyName('a procedure name');
+        const args = this.isOp('(') ? this.argList() : [];
+        return { ...at, k: 'call', name: n.v, args };
+      }
+      case 'end': this.p++; return { ...at, k: 'end' };
+      case 'on':
+        if (this.isId('raster', this.peek())) {
+          this.p += 2;
+          const line = this.expr();
+          this.expectId('call');
+          return { ...at, k: 'onRaster', at: line, name: this.name('the procedure to run').v };
+        }
+        break;
+      case 'show':
+        if (this.isId('picture', this.peek())) { this.p += 2; return { ...at, k: 'showPicture', name: this.name('the picture\'s name').v }; }
+        break;
+      case 'stop':
+        if (this.isId('sprite', this.peek())) { this.p += 2; return { ...at, k: 'stopSprite', n: this.expr() }; }
+        if (this.isId('music', this.peek())) { this.p += 2; return { ...at, k: 'stopMusic' }; }
+        if (this.isId('samples', this.peek())) { this.p += 2; return { ...at, k: 'stopSample' }; }
+        if (this.isId('sample', this.peek())) {
+          this.p += 2;
+          if (this.atEol()) this.err('Which sample to stop: stop sample 2 (a channel, 1-7), stop sample boom (wherever it plays), or stop samples (all)');
+          return { ...at, k: 'stopSample', e: this.expr() };
+        }
+        if (this.isId('raster', this.peek())) {
+          this.p += 2;
+          if (this.atEol()) return { ...at, k: 'stopRaster' };
+          return { ...at, k: 'stopRaster', name: this.name('the raster procedure to stop').v };
+        }
+        // on its own it ends the program, as "end" does
+        if (['nl', 'eof'].includes(this.peek().t) || this.isOp(':', this.peek()) || this.isId('else', this.peek())) { this.p++; return { ...at, k: 'end' }; }
+        this.err('What to stop: stop sprite n, stop music, stop sample n, stop samples, stop raster; or just "stop" to end the program', this.peek());
+      // eslint-disable-next-line no-fallthrough
+      case 'sprite': this.p++; return { ...at, ...this.spriteStmt(t) };
+      case 'move': {
+        this.p++;
+        this.expectId('sprite');
+        const n = this.expr();
+        this.expectId('to');
+        const x = this.expr(); this.expectOp(',', '"," between x and y');
+        const y = this.expr();
+        if (this.acceptId('speed')) { const sp = this.speedValue(); return { ...at, k: 'move', n, x, y, speed: sp.e, fixed: sp.fixed }; }
+        return { ...at, k: 'move', n, x, y };
+      }
+      case 'volume': this.p++; this.acceptOp('='); return { ...at, k: 'volume', e: this.expr() };
+      case 'voice': {
+        this.p++;
+        const w2 = this.tok.t === 'id' ? this.tok.v : '';
+        if ((w2 === 'on' || w2 === 'off') && this.isOp('(', this.peek())) {
+          this.p++;
+          return { ...at, k: 'voiceGate', on: w2 === 'on', v: this.bracketed('a voice number (1-6)') };
+        }
+        const props= { wave: 'wave', pulse: 'pulse', frequency: 'frequency', note: 'note', envelope: 'envelope' };
+        const prop = props[w2];
+        if (!prop) this.err('Voices have: voice wave(v), voice envelope(v), voice pulse(v), voice note(v), voice frequency(v), voice on(v), voice off(v)');
+        this.p++;
+        const v = this.bracketed('a voice number (1-6)');
+        this.acceptOp('=');
+        if (prop === 'note' && this.tok.t === 'str') {
+          const nt = this.tok;
+          const n = parseNote(nt.v);
+          if (n === undefined) this.err('A note is a letter A-G, then # (sharp) or b (flat) if you like, then an octave 0-7: like "C4", "F#3" or "Bb2"', nt);
+          this.p++;
+          return { ...at, k: 'voiceSet', prop, v, e: [], note: n };
+        }
+        const e = [this.expr()];
+        if (prop === 'envelope') {
+          for (let i = 0; i < 3; i++) { this.expectOp(',', 'four values: attack, decay, sustain, release (each 0-15)'); e.push(this.expr()); }
+        }
+        return { ...at, k: 'voiceSet', prop, v, e };
+      }
+      case 'play': {
+        this.p++;
+        if (this.acceptId('music') || this.acceptId('tune')) {
+          const n = this.name('the tune\'s name (from include music)').v;
+          const song = this.acceptId('song') ? this.expr() : undefined;
+          return { ...at, k: 'playTune', name: n, song };
+        }
+        if (this.acceptId('sample')) {
+          const name = this.name('the sample\'s name (from include sample)').v;
+          const s= { ...at, k: 'playSample', name, loop: false };
+          for (;;) {
+            if (this.acceptId('loop')) { s.loop = true; continue; }
+            if (this.isId('on') && this.isId('channel', this.peek())) this.p++;
+            const w2 = this.tok.t === 'id' ? String(this.tok.v) : '';
+            const key = ({ channel: 'ch', volume: 'vol', pan: 'pan', rate: 'rate' } )[w2 ];
+            if (!key) break;
+            if (s[key]) this.err(`"${w2}" is there twice`);
+            this.p++; this.acceptOp('=');
+            s[key] = this.expr();
+          }
+          if (!this.atEol() && !this.isOp(':') && !this.isId('else')) this.err('After play sample and its name: channel n, volume v, pan p, rate r or loop');
+          return s;
+        }
+        const st = this.tok;
+        if (st.t !== 'str') this.err('Put the notes in quotes, like: play "C4 E4 G4:20 R C5"');
+        this.p++;
+        const notes= [];
+        for (const word of st.v.split(/\s+/).filter(Boolean)) {
+          const m = /^([a-g][#b]?[0-7]|r)(?::(\d+))?$/i.exec(word);
+          const len = m?.[2] !== undefined ? +m[2] : 10;
+          const n = m && m[1].toLowerCase() !== 'r' ? parseNote(m[1]) : -1;
+          if (!m || n === undefined) this.err(`"${word}" isn't a note. Notes are like C4, F#3, Bb2 (letter, # or b, octave 0-7), R is a rest, and :20 after a note makes it last 20 frames`, st);
+          if (len < 1 || len > 255) this.err(`"${word}": a note lasts 1 to 255 frames`, st);
+          notes.push([n, len]);
+        }
+        return { ...at, k: 'play', notes };
+      }
+      case 'sound': {
+        this.p++;
+        const e = this.tok.t === 'id' ? this.tok.v : '';
+        if (!EFFECT_NAMES.includes(e)) this.err(`The sound effects are: ${EFFECT_NAMES.join(', ')}`);
+        this.p++;
+        return { ...at, k: 'sound', effect: e };
+      }
+      case 'filter': {
+        this.p++;
+        const w2 = this.tok.t === 'id' ? this.tok.v : '';
+        if (w2 === 'voice') { this.p++; const v = this.bracketed('a voice number (1-6)'); return { ...at, k: 'filter', prop: 'voice', v, e: this.setValue() }; }
+        if (w2 !== 'cutoff' && w2 !== 'resonance' && w2 !== 'type') this.err('Expected filter cutoff n (0-2047), filter resonance n (0-15), filter type F_LOWPASS / F_BANDPASS / F_HIGHPASS, or filter voice(v) on/off');
+        this.p++;
+        this.acceptOp('=');
+        return { ...at, k: 'filter', prop: w2, e: this.expr() };
+      }
+      case 'animate': {
+        this.p++;
+        this.expectId('sprite');
+        const n = this.expr();
+        if (this.acceptId('off')) return { ...at, k: 'animate', n };
+        if (!this.acceptId('frames')) this.expectId('frame');
+        const first = this.expr();
+        this.expectId('to');
+        const last = this.expr();
+        const speed = this.acceptId('speed') ? this.expr() : undefined;
+        return { ...at, k: 'animate', n, first, last, speed };
+      }
+      // eslint-disable-next-line no-fallthrough
+      case 'poke': case 'pokew': {
+        this.p++;
+        const addr = this.expr(); this.expectOp(',');
+        return { ...at, k: w, addr, e: this.expr() };
+      }
+      case 'wait': {
+        this.p++;
+        if (this.acceptId('frame')) return { ...at, k: 'waitFrames' };
+        if (this.acceptId('frames')) return { ...at, k: 'waitFrames', n: this.expr() };
+        if (this.acceptId('key')) return { ...at, k: 'waitKey' };
+        if (this.acceptId('fire')) return { ...at, k: 'waitFire', port: this.bracketed('a joystick port (1 or 2)') };
+        if (this.acceptId('sprite')) return { ...at, k: 'waitSprite', n: this.expr() };
+        if (this.acceptId('music')) return { ...at, k: 'waitMusic' };
+        if (this.acceptId('raster')) return { ...at, k: 'cmd', op: 'waitRaster', args: [this.expr()] };
+        const ft = this.tok;
+        if (ft.t === 'num' && ft.fx !== undefined && (this.isId('seconds', this.peek()) || this.isId('second', this.peek()))) {
+          this.p += 2;
+          if (ft.fx / 256 > 500) this.err('A wait with a fraction is up to 500 seconds', ft);
+          return { ...at, k: 'waitFrac', pal: Math.max(1, Math.round(ft.fx * 50 / 256)), ntsc: Math.max(1, Math.round(ft.fx * 60 / 256)) };
+        }
+        const n = this.expr();
+        if (this.acceptId('seconds') || this.acceptId('second')) return { ...at, k: 'waitSeconds', n };
+        if (this.acceptId('frames') || this.acceptId('frame')) return { ...at, k: 'waitFrames', n };
+        this.err('Expected "wait frame", "wait frames n", "wait n seconds" or "wait key"');
+      }
+      // eslint-disable-next-line no-fallthrough
+      case 'random': {
+        if (this.isId('seed', this.peek())) {
+          this.p += 2; this.acceptOp('=');
+          return { ...at, k: 'seed', e: this.expr() };
+        }
+        this.err('Did you mean "random seed n"? random(a, b) gives a number to use in a sum');
+      }
+      // eslint-disable-next-line no-fallthrough
+      case 'randomize': this.p++; return { ...at, k: 'randomize' };
+      case 'dim': {
+        this.p++;
+        const one = ()=> {
+          const p = this.pos();
+          const n = this.name('an array name');
+          this.expectOp('(');
+          const dims = [this.constExpr('an array size')];
+          if (this.acceptOp(',')) dims.push(this.constExpr('an array size'));
+          if (this.isOp(',')) this.err('Arrays can have one or two sizes, like dim map(40, 25)');
+          this.expectOp(')');
+          if (dims.some((d) => d < 0 || d > 8000)) this.err('An array size must be between 0 and 8000');
+          return { ...p, k: 'dim', name: n.v, dims };
+        };
+        const body = [one()];
+        while (this.acceptOp(',')) body.push(one());
+        return body.length === 1 ? { ...body[0], ...at } : { ...at, k: 'group', body };
+      }
+      case 'const': {
+        this.p++;
+        const n = this.name('a constant name');
+        this.expectOp('=');
+        this.consts.set(n.v, this.constExpr('a constant value'));
+        return null;
+      }
+      case 'shared': {
+        this.p++;
+        if (!this.inRoutine) this.err('"shared" is only for inside a function or procedure');
+        const names = [this.name('a variable name').v];
+        while (this.acceptOp(',')) names.push(this.name('a variable name').v);
+        return { ...at, k: 'shared', names };
+      }
+      case 'function': case 'procedure': {
+        if (this.inRoutine) this.err(`A ${w} can't be inside another function or procedure`);
+        this.p++;
+        const n = this.name(`a ${w} name`);
+        const params= [];
+        if (this.acceptOp('(') && !this.acceptOp(')')) {
+          do {
+            const byref = this.isId('byref') && this.peek().t === 'id';
+            if (byref) {
+              if (w === 'function') this.err('"byref" is for procedures: a function gives its answer with "return"');
+              this.p++;
+            }
+            const pn = this.name('a parameter name').v;
+            const def = this.acceptOp('=') ? this.expr() : undefined;
+            if (def && byref) this.err('A "byref" parameter changes a variable of the caller, so it can\'t have a default value');
+            if (!def && params.some((q) => q.def)) this.err('Parameters with a default value must come last');
+            params.push({ name: pn, def, ...(byref ? { byref } : {}) });
+          } while (this.acceptOp(','));
+          this.expectOp(')');
+        }
+        const r= { ...at, name: n.v, isFunction: w === 'function', params, body: [] };
+        this.inRoutine = r;
+        r.body = this.block([`end ${w}`]);
+        r.endLine = this.tok.line;
+        this.inRoutine = null;
+        this.p += 2;
+        this.routines.push(r);
+        return null;
+      }
+      case 'byte': case 'word': case 'number': case 'text':
+        if (this.peek().t === 'id') this.err('Variables don\'t need a type: numbers are whole numbers from -32768 to 32767, and names ending in $ (like name$) hold text');
+        break;
+      case 'input': {
+        this.p++;
+        let prompt;
+        if (this.tok.t === 'str') {
+          prompt = this.tok.v;
+          this.p++;
+          if (!this.acceptOp(';') && !this.acceptOp(',')) this.err('Put ; between the question and the variable, like: input "YOUR NAME"; name$');
+        }
+        const n = this.target();
+        const idx = this.isOp('(') ? this.argList() : undefined;
+        return { ...at, k: 'input', prompt, target: { ...n, idx } };
+      }
+      case 'include': {
+        this.p++;
+        if (this.acceptId('sprites') || this.acceptId('sprite')) {
+          const f = this.tok;
+          if (f.t !== 'str') this.err('Put the file name in quotes, like: include sprites "ship.spd" at 20');
+          this.p++;
+          this.expectId('at');
+          const frame = this.constExpr('the first frame number');
+          if (frame < 0 || frame > 255) this.err('Frame numbers go from 0 to 255');
+          return { ...at, k: 'includeSprites', path: f.v, frame };
+        }
+        const kinds= { data: 'data', map: 'map', charset: 'charset', font: 'charset', picture: 'picture', music: 'music', tune: 'music', sample: 'sample', asm: 'asm' };
+        const kind = this.tok.t === 'id' ? kinds[this.tok.v] : undefined;
+        if (!kind) this.err('What to include: include sprites, include charset, include picture, include map, include data, include music, include sample or include asm, then the file name in quotes');
+        this.p++;
+        const f = this.tok;
+        if (f.t !== 'str') this.err(`Put the file name in quotes, like: include ${kind} "file" as name`);
+        this.p++;
+        if (kind === 'asm') {
+          if (this.isId('as')) this.err('An assembler file needs no name: its labels are used as they are');
+          return { ...at, k: 'includeFile', kind, path: f.v, name: '', consts: this.consts };
+        }
+        let name = kind === 'charset' ? 'font' : '';
+        if (this.acceptId('as')) name = this.name(`a name for the ${kind}`).v;
+        else if (kind !== 'charset') this.err(`Give it a name to use in the program: include ${kind} "${f.v}" as ${kind === 'music' ? 'tune' : kind === 'picture' ? 'title' : kind === 'map' ? 'level' : kind === 'sample' ? 'boom' : 'table'}`);
+        if (name.endsWith('$')) this.err('Included files have names without $');
+        let width;
+        if (kind === 'map') {
+          if (!this.acceptId('width')) this.err(`A map needs its width (how many bytes a row has): include map "${f.v}" as ${name} width 40`);
+          width = this.constExpr('the map width');
+          if (width < 1 || width > 1024) this.err('A map is 1 to 1024 wide');
+        }
+        let rate;
+        if (kind === 'sample' && this.acceptId('rate')) {
+          rate = this.constExpr('the sample rate');
+          if (rate < 1000 || rate > 48000) this.err('A sample rate is 1000 to 48000 (samples a second); 8000 is plenty for sound effects');
+        }
+        return { ...at, k: 'includeFile', kind, path: f.v, name, width, rate };
+      }
+      // eslint-disable-next-line no-fallthrough
+      case 'asm': {
+        const lines = this.defs.get(t.line);
+        if (!lines || this.peek().t !== 'nl') break;
+        this.p++;
+        this.skipNewlines();
+        if (!(this.isId('end') && this.isId('asm', this.peek()))) this.err('This asm block is missing its "end asm"', t);
+        this.p += 2;
+        return { ...at, k: 'asm', lines, consts: this.consts };
+      }
+    }
+    if (LATER_WORDS.has(w) && !this.own.has(w) && !this.isOp('=', this.peek()) && !this.isOp('(', this.peek())) {
+      const c = this.later(w);
+      if (c) return { ...at, ...c } ;
+    }
+    if (w === 'charset' && this.peek().t === 'id' && !['upper', 'lower'].includes(String(this.peek().v))) { this.p++; return { ...at, k: 'charsetUse', name: this.name('a character set name').v }; }
+    if (COMMAND_WORDS.has(w) && !this.isOp('=', this.peek()) && !this.isOp('(', this.peek())) {
+      const c = this.command6e(w);
+      if (c) return { ...at, ...c } ;
+    }
+    if ((COMMAND_WORDS.has(w) && !this.isOp('=', this.peek()) && !this.isOp('(', this.peek())) || ((w === 'char' || w === 'charcolour' || w === 'charcolor') && this.isOp('(', this.peek()))) {
+      const c = this.command(w);
+      if (c) return { ...at, ...c };
+    }
+    if (w === 'else' || w === 'next' || w === 'until' || w === 'case') this.err(`"${w}" without a matching start`);
+    if (RESERVED.has(w) && !BUILTINS[w]) this.err(`"${w}" can't start a line`);
+    // assignment, array assignment or procedure call
+    const nameTok = this.name('a variable or procedure name');
+    if (this.isOp('=')) { this.p++; return { ...at, k: 'assign', target: { ...at, name: nameTok.v }, e: this.expr() }; }
+    if (this.isOp('(')) {
+      // a(1) = 5  or  proc(1, 2)
+      const save = this.p;
+      const args = this.argList();
+      if (this.acceptOp('=')) return { ...at, k: 'assign', target: { ...at, name: nameTok.v, idx: args }, e: this.expr() };
+      if (this.atEol()) return { ...at, k: 'call', name: nameTok.v, args };
+      this.p = save;
+    }
+    // proc 1, 2   or   proc
+    const args= [];
+    if (!this.atEol()) {
+      args.push(this.expr(true));
+      while (this.acceptOp(',')) args.push(this.expr(true));
+    }
+    return { ...at, k: 'call', name: nameTok.v, args };
+  }
+
+  target(){
+    const t = this.name('a variable name');
+    return { line: t.line, col: t.col, name: t.v };
+  }
+
+  /** a variable or list element to put something in */
+  place(){
+    const t = this.target();
+    if (this.isOp('(')) t.idx = this.argList();
+    return t;
+  }
+
+  /** Commands a program's own procedure of the same name goes before (null: not one of them). */
+  later(w){
+    const at = this.pos();
+    switch (w) {
+      case 'data': {
+        this.p++;
+        const items= [];
+        do {
+          const t = this.tok;
+          if (t.t === 'str') {
+            if (t.v.length > 80) this.err('Text holds at most 80 characters', t);
+            this.p++; items.push(t.v);
+          } else items.push(this.constExpr('a data value'));
+        } while (this.acceptOp(','));
+        return { ...at, k: 'data', items };
+      }
+      case 'read': {
+        this.p++;
+        const targets = [this.place()];
+        while (this.acceptOp(',')) targets.push(this.place());
+        return { ...at, k: 'read', targets };
+      }
+      case 'restore': this.p++; return { ...at, k: 'restore', name: this.atEol() || this.isId('else') ? undefined : this.name('a label name').v };
+      case 'swap': {
+        this.p++;
+        const a = this.place();
+        this.expectOp(',', '"," and what to swap it with: swap a, b');
+        return { ...at, k: 'swap', a, b: this.place() };
+      }
+      case 'shuffle': {
+        this.p++;
+        const name = this.name('the list to shuffle').v;
+        if (this.isOp('(')) this.err(`Just the list's name: shuffle ${name}, or shuffle ${name} from 1 to 10 for part of it`);
+        if (!this.acceptId('from')) return { ...at, k: 'shuffle', name };
+        const from = this.expr();
+        this.expectId('to');
+        return { ...at, k: 'shuffle', name, from, to: this.expr() };
+      }
+      case 'increase': case 'decrease': {
+        this.p++;
+        const target = this.place();
+        return { ...at, k: 'increase', target, by: this.acceptId('by') ? this.expr() : undefined, down: w === 'decrease' };
+      }
+      case 'draw': {
+        if (!this.isId('text', this.peek())) return null;
+        this.p += 2;
+        const x = this.expr(); this.expectOp(',', '"," between x and y');
+        const y = this.expr(); this.expectOp(',', '"," and the text: draw text x, y, "HELLO"');
+        const items = this.printItems('size');
+        if (!items.length) this.err('What to write: draw text x, y, "HELLO"');
+        return { ...at, k: 'drawText', x, y, items, size: this.acceptId('size') ? this.expr() : undefined };
+      }
+    }
+    return null;
+  }
+
+  /** Disk, Ultimate and debugging commands (null: not one of them). */
+  command6e(w){
+    const at = this.pos(this.tok);
+    const num = (v)=> ({ ...this.pos(this.tok), k: 'num', v });
+    switch (w) {
+      case 'load': {
+        this.p++;
+        const name = this.expr(true);
+        if (this.acceptId('to')) return { ...at, k: 'disk', op: 'load', name, args: [this.expr()] };
+        return { ...at, k: 'disk', op: 'load', name, args: [] };
+      }
+      case 'save': {
+        this.p++;
+        const name = this.expr(true);
+        this.expectId('from', '"from" and the address to save from: save "name" from address length n');
+        const a = this.expr();
+        this.expectId('length', '"length" and how many bytes: save "name" from address length n');
+        return { ...at, k: 'disk', op: 'save', name, args: [a, this.expr()] };
+      }
+      case 'directory': this.p++; return { ...at, k: 'disk', op: 'directory', args: [] };
+      case 'disk':
+        if (!this.isId('device', this.peek())) return null;
+        this.p += 2; this.acceptOp('=');
+        return { ...at, k: 'disk', op: 'device', args: [this.expr()] };
+      case 'speed': this.p++; this.acceptOp('='); return { ...at, k: 'cmd', op: 'speed', args: [this.expr()] };
+      case 'badlines':
+        this.p++;
+        if (this.acceptId('on')) return { ...at, k: 'cmd', op: 'badlines', args: [num(1)] };
+        if (this.acceptId('off')) return { ...at, k: 'cmd', op: 'badlines', args: [num(0)] };
+        return this.err('Expected badlines on or badlines off');
+      case 'reu': {
+        this.p++;
+        const how = this.tok.t === 'id' ? String(this.tok.v) : '';
+        const pair = ()=> { const b = this.expr(); this.expectOp(',', '"," between the REU bank and the place in it'); return [b, this.expr()]; };
+        const len = ()=> { this.expectId('length', '"length" and how many bytes'); return this.expr(); };
+        if (how === 'store') { this.p++; const a = this.expr(); this.expectId('to', '"to" and the REU bank, place: reu store address to bank, place length n'); const bo = pair(); return { ...at, k: 'reu', op: 'store', args: [a, ...bo, len()] }; }
+        if (how === 'fetch') { this.p++; const bo = pair(); this.expectId('to', '"to" and the address: reu fetch bank, place to address length n'); const a = this.expr(); return { ...at, k: 'reu', op: 'fetch', args: [a, ...bo, len()] }; }
+        if (how === 'swap') { this.p++; const a = this.expr(); this.expectId('with', '"with" and the REU bank, place: reu swap address with bank, place length n'); const bo = pair(); return { ...at, k: 'reu', op: 'swap', args: [a, ...bo, len()] }; }
+        return this.err('Expected reu store, reu fetch or reu swap');
+      }
+      case 'breakpoint': this.p++; return { ...at, k: 'breakpoint' };
+      case 'ultimate': {
+        if (this.isId('setting', this.peek()) || this.isId('lights', this.peek())) return this.ultimateSetting(at);
+        if (!this.isId('command', this.peek())) return null;
+        this.p += 2;
+        const items= [];
+        do items.push(this.expr(true)); while (this.acceptOp(','));
+        return { ...at, k: 'ultimate', items };
+      }
+      case 'palette': {
+        // palette reset / palette colour(c) = …; anything else isn't this command (a procedure called palette, say)
+        const nx = this.peek();
+        if (nx.t !== 'id' || !['reset', 'colour', 'color'].includes(String(nx.v))) return null;
+        this.p++;
+        if (this.acceptId('reset')) return { ...at, k: 'ultimate', items: [num(4), num(0x54)] };
+        this.p++;
+        const c = this.bracketed('a colour (0-15)');
+        this.expectOp('=', '"=" and the red, green and blue (each 0-255): palette colour(C_BLUE) = 0, 0, 170');
+        const r = this.expr(); this.expectOp(',', '"," between red, green and blue');
+        const g = this.expr(); this.expectOp(',', '"," between red, green and blue');
+        return { ...at, k: 'ultimate', items: [num(4), num(0x53), c, r, g, this.expr()] };
+      }
+      case 'watch': {
+        this.p++;
+        const targets= [];
+        do {
+          const t = this.target();
+          if (this.isOp('(')) t.idx = this.argList();
+          targets.push(t);
+        } while (this.acceptOp(','));
+        return { ...at, k: 'watch', targets };
+      }
+      case 'debug': {
+        if (!this.isId('print', this.peek())) return this.err('Expected debug print and what to show, like: debug print "x = "; x');
+        this.p += 2;
+        return { ...at, k: 'debugPrint', items: this.printItems() };
+      }
+    }
+    return null;
+  }
+
+  print(){
+    let at;
+    // print centre row, ... ("centre" on its own is still a variable: print centre; "X")
+    const nx = this.peek();
+    if ((this.isId('centre') || this.isId('center')) && (nx.t === 'num' || (nx.t === 'id' && !['and', 'or', 'xor', 'mod', 'else'].includes(nx.v)))) {
+      this.p++;
+      const row = this.expr();
+      this.expectOp(',', '"," and the text: print centre 12, "GAME OVER"');
+      const items = this.printItems();
+      if (!items.length) this.err('What to print: print centre 12, "GAME OVER"');
+      return { k: 'printCentre', row, items };
+    }
+    if (this.acceptId('at')) {
+      const x = this.expr(); this.expectOp(',', '"," between the column and the row');
+      const y = this.expr();
+      at = [x, y];
+      if (!this.atEol()) { if (!this.acceptOp(',')) this.expectOp(';', '"," after the row'); }
+      else return { k: 'print', at, items: [{ sep: ';' }] };
+    }
+    return { k: 'print', at, items: this.printItems() };
+  }
+
+  /** things to print, joined with ; or , (up to the end, or the word `stop`) */
+  printItems(stop){
+    const items= [];
+    while (!this.atEol() && !this.isId('else') && !(stop && items.length && this.isId(stop) && !this.isId('of', this.peek()))) {
+      if (this.isOp(';') || this.isOp(',')) { items.push({ sep: this.next().v }); continue; }
+      if (items.length && !('sep' in items[items.length - 1])) this.err('Put ";" or "," between the things to print');
+      items.push({ e: this.expr(true) });
+    }
+    return items;
+  }
+
+  ifStmt(){
+    const cond = this.expr();
+    const hasThen = this.acceptId('then');
+    const pos = { line: 0, col: 0 };
+    // one-line form: if c then a : b else c : d
+    if (hasThen && !(this.kind() === 'nl')) {
+      const then= [];
+      let els;
+      let into = then;
+      for (;;) {
+        if (this.isId('else')) { this.p++; els = into = []; continue; }
+        if (this.kind() === 'nl' || this.kind() === 'eof') break;
+        // "if x then label" is not supported: be explicit
+        const s = this.statement(); if (s) into.push(s);
+        if (!this.acceptOp(':')) {
+          if (this.isId('else')) continue;
+          if (!(this.kind() === 'nl' || this.kind() === 'eof')) this.endStatement();
+          break;
+        }
+      }
+      return { ...pos, k: 'if', cond, then, elifs: [], else: els };
+    }
+    const then = this.block(['else', 'end if']);
+    const elifs= [];
+    let els;
+    while (this.atEnder(['else', 'end if']) === 'else') {
+      if (this.isId('elseif')) { this.p++; }
+      else {
+        this.p++; // else
+        if (!this.isId('if')) { els = this.block(['end if']); break; }
+        this.p++;
+      }
+      const c = this.expr();
+      this.acceptId('then');
+      elifs.push({ cond: c, body: this.block(['else', 'end if']) });
+    }
+    this.p += this.isId('endif') ? 1 : 2;
+    return { ...pos, k: 'if', cond, then, elifs, else: els };
+  }
+
+  /** "(value)" */
+  /** Screen, graphics, raster and memory commands. */
+  command(w){
+    const cmd = (op, args) => ({ k: 'cmd' , op, args });
+    const num = (v)=> ({ line: this.tok.line, col: this.tok.col, k: 'num', v });
+    const onOff = (what)=> {
+      if (this.acceptId('on')) return num(1);
+      if (this.acceptId('off')) return num(0);
+      return this.err(`Expected ${what} on or ${what} off`);
+    };
+    const pair = ()=> { const x = this.expr(); this.expectOp(',', '"," between x and y'); return [x, this.expr()]; };
+    const fixed = (what, ok)=> {
+      const t = this.tok;
+      const e = this.expr();
+      const v = foldConst(e);
+      if (v === undefined || !ok.includes(v)) this.err(`${what} is ${ok.join(' or ')}`, t);
+      return e;
+    };
+    this.p++;
+    switch (w) {
+      case 'char': case 'charcolour': case 'charcolor': {
+        this.expectOp('(');
+        const xy = pair();
+        this.expectOp(')');
+        this.expectOp('=', `"=" and the ${w === 'char' ? 'character code' : 'colour'}`);
+        return cmd(w === 'char' ? 'setchar' : 'setcolour', [...xy, this.expr()]);
+      }
+      case 'fill': {
+        if (this.acceptId('memory')) {
+          this.acceptId('at');
+          const addr = this.expr();
+          this.expectId('length');
+          const n = this.expr();
+          this.expectId('with');
+          return cmd('fillmem', [addr, n, this.expr()]);
+        }
+        const args = [this.expr()];
+        for (let i = 0; i < 5; i++) { this.expectOp(',', 'fill x, y, width, height, character, colour'); args.push(this.expr()); }
+        return cmd('fill', args);
+      }
+      case 'reverse': return cmd('reverse', [onOff('reverse')]);
+      case 'screen': return cmd('screen', [onOff('screen')]);
+      case 'charset':
+        if (this.acceptId('upper')) return cmd('charset', [num(0)]);
+        if (this.acceptId('lower')) return cmd('charset', [num(1)]);
+        return this.err('Expected charset upper (capitals and graphics) or charset lower (small and capital letters)');
+      case 'mode': this.acceptOp('='); return cmd('mode', [this.expr()]);
+      case 'pen': this.acceptOp('='); return cmd('pen', [this.expr()]);
+      case 'plot': return cmd('plot', pair());
+      case 'unplot': return cmd('unplot', pair());
+      case 'line': case 'box': { const a = pair(); this.expectId('to'); return cmd(w, [...a, ...pair()]); }
+      case 'filled': {
+        if (this.acceptId('circle')) { const a = pair(); this.expectOp(',', '"," and the radius'); return cmd('fcircle', [...a, this.expr()]); }
+        this.expectId('box', '"filled box" or "filled circle"'); const a = pair(); this.expectId('to'); return cmd('fbox', [...a, ...pair()]); }
+      case 'circle': { const a = pair(); this.expectOp(',', '"," and the radius'); return cmd('circle', [...a, this.expr()]); }
+      case 'bitmap': this.expectId('clear'); return cmd('bclear', []);
+      case 'scroll': {
+        const d = this.acceptId('x') ? 'scrollx' : this.acceptId('y') ? 'scrolly' : this.err('Expected scroll x n or scroll y n (n from 0 to 7)');
+        this.acceptOp('=');
+        return cmd(d, [this.expr()]);
+      }
+      case 'columns': this.acceptOp('='); return cmd('columns', [fixed('The screen width', [38, 40])]);
+      case 'rows': this.acceptOp('='); return cmd('rows', [fixed('The screen height', [24, 25])]);
+      case 'reset': this.expectId('timer'); return cmd('resetTimer', []);
+      case 'mouse': this.expectId('port'); this.acceptOp('='); return cmd('mousePort', [fixed('The mouse port', [1, 2])]);
+      case 'shift': {
+        this.expectId('screen');
+        const dirs= { left: 0, right: 1, up: 2, down: 3 };
+        const d = this.tok.t === 'id' ? dirs[String(this.tok.v)] : undefined;
+        if (d === undefined) this.err('Expected shift screen left, right, up or down');
+        this.p++;
+        return cmd('shift', [num(d)]);
+      }
+      case 'copy': {
+        const from = this.expr();
+        this.expectId('to');
+        const to = this.expr();
+        this.expectId('length');
+        return cmd('copy', [from, to, this.expr()]);
+      }
+      case 'sys': return cmd('sys', [this.expr()]);
+    }
+    this.p--;
+    return null;
+  }
+
+  bracketed(what){
+    this.expectOp('(', `"(" and ${what}`);
+    const e = this.expr();
+    this.expectOp(')');
+    return e;
+  }
+
+  /** A speed in pixels per frame: a whole number (any sum) or a fixed number with a fraction like 0.5 (as 8.8 fixed point). */
+  speedValue(){
+    const t = this.tok;
+    const neg = this.isOp('-') && this.peek().t === 'num' && (this.peek() ).fx !== undefined;
+    const n = neg ? this.peek() : t;
+    if (n.t === 'num' && n.fx !== undefined) {
+      this.p += neg ? 2 : 1;
+      return { e: { line: t.line, col: t.col, k: 'num', v: neg ? -n.fx : n.fx }, fixed: true };
+    }
+    return { e: this.expr(), fixed: false };
+  }
+
+  /** "= value", "value", "on" or "off" */
+  setValue(){
+    const t = this.tok;
+    if (this.acceptId('on')) return { line: t.line, col: t.col, k: 'num', v: 1 };
+    if (this.acceptId('off')) return { line: t.line, col: t.col, k: 'num', v: 0 };
+    this.acceptOp('=');
+    const t2 = this.tok;
+    if (this.acceptId('on')) return { line: t2.line, col: t2.col, k: 'num', v: 1 };
+    if (this.acceptId('off')) return { line: t2.line, col: t2.col, k: 'num', v: 0 };
+    return this.expr();
+  }
+
+  spriteStmt(start){
+    const at = this.pos(start);
+    const t = this.tok;
+    if (t.t !== 'id') this.err('Expected what to do with the sprite, like: sprite on(0), sprite x(0) = 100');
+    const w = t.v;
+    if ((w === 'on' || w === 'off') && this.isOp('(', this.peek())) {
+      this.p++;
+      return { ...at, k: 'spriteOnOff', on: w === 'on', n: this.bracketed('a sprite number (0-7)') };
+    }
+    if (w === 'define') {
+      this.p++;
+      const frame = this.constExpr('the frame number');
+      if (frame < 0 || frame > 255) this.err('Frame numbers go from 0 to 255');
+      const data = spriteRows(this.defs.get(start.line) ?? [], start.line);
+      this.skipNewlines();
+      if (!(this.isId('end') && this.isId('define', this.peek()))) this.err('This sprite is missing its "end define"');
+      this.p += 2;
+      return { ...at, k: 'spriteDefine', frame, data };
+    }
+    if (w === 'speed') {
+      this.p++;
+      const axis = this.tok.t === 'id' ? this.tok.v : '';
+      if (axis !== 'x' && axis !== 'y') this.err('Expected "sprite speed x(n)" or "sprite speed y(n)"');
+      this.p++;
+      const n = this.bracketed('a sprite number (0-7)');
+      this.acceptOp('=');
+      const sp = this.speedValue();
+      return { ...at, k: 'spriteSet', prop: axis === 'x' ? 'speedx' : 'speedy', n, e: sp.e, fixed: sp.fixed };
+    }
+    const shared= { colour1: 'colour1', color1: 'colour1', colour2: 'colour2', color2: 'colour2' };
+    if (shared[w]) { this.p++; return { ...at, k: 'spriteSet', prop: shared[w], e: this.setValue() }; }
+    const props= {
+      x: 'x', y: 'y', colour: 'colour', color: 'colour', shape: 'shape', multicolour: 'multicolour', multicolor: 'multicolour',
+      wide: 'wide', tall: 'tall', behind: 'behind', edge: 'edge',
+    };
+    const prop = props[w];
+    if (!prop) this.err(`Unknown sprite setting "${w}". Sprites have: on(n), off(n), x(n), y(n), colour(n), shape(n), multicolour(n), wide(n), tall(n), behind(n), edge(n), speed x(n), speed y(n), colour1, colour2, define`);
+    this.p++;
+    const n = this.bracketed('a sprite number (0-7)');
+    return { ...at, k: 'spriteSet', prop, n, e: this.setValue() };
+  }
+
+  argList(){
+    this.expectOp('(');
+    const args= [];
+    if (this.acceptOp(')')) return args;
+    do args.push(this.expr()); while (this.acceptOp(','));
+    this.expectOp(')', '")" or ","');
+    return args;
+  }
+
+  constExpr(what){
+    const t = this.tok;
+    const v = foldConst(this.expr());
+    if (v === undefined) this.err(`${what[0].toUpperCase() + what.slice(1)} must be a fixed number`, t);
+    return v;
+  }
+
+  // --- expressions, lowest precedence first
+  expr(allowText = false){
+    const e = this.orExpr();
+    void allowText;
+    return e;
+  }
+  binLevel(ops, nextLevel){
+    let l = nextLevel();
+    for (;;) {
+      const t = this.tok;
+      const op = (t.t === 'op' || t.t === 'id') && ops.includes(t.v) ? t.v : null;
+      if (!op) return l;
+      this.p++;
+      const r = nextLevel();
+      l = { line: t.line, col: t.col, k: 'bin', op, l, r };
+    }
+  }
+  orExpr(){ return this.binLevel(['or', 'xor'], () => this.andExpr()); }
+  andExpr(){ return this.binLevel(['and'], () => this.notExpr()); }
+  notExpr(){
+    const t = this.tok;
+    if (this.acceptId('not')) return { line: t.line, col: t.col, k: 'un', op: 'not', e: this.notExpr() };
+    return this.cmpExpr();
+  }
+  cmpExpr(){ return this.binLevel(['=', '<>', '<', '>', '<=', '>='], () => this.shiftExpr()); }
+  shiftExpr(){ return this.binLevel(['<<', '>>'], () => this.addExpr()); }
+  addExpr(){ return this.binLevel(['+', '-'], () => this.mulExpr()); }
+  mulExpr(){ return this.binLevel(['*', '/', 'mod'], () => this.unary()); }
+  unary(){
+    const t = this.tok;
+    if (this.acceptOp('-')) return { line: t.line, col: t.col, k: 'un', op: '-', e: this.unary() };
+    if (this.acceptOp('+')) return this.unary();
+    return this.primary();
+  }
+  primary(){
+    const t = this.tok;
+    const at = this.pos(t);
+    if (t.t === 'num') {
+      this.p++;
+      if (t.fx !== undefined) this.err('Numbers with a fraction, like 0.5, only work as speeds and waits: move sprite 0 to 100, 50 speed 0.5, sprite speed x(0) = 1.5 or wait 0.5 seconds');
+      if (t.v > 65535) this.err('Numbers go up to 65535');
+      return { ...at, k: 'num', v: t.v };
+    }
+    if (t.t === 'str') { this.p++; return { ...at, k: 'str', v: t.v }; }
+    if (this.acceptOp('(')) { const e = this.expr(); this.expectOp(')'); return e; }
+    if (t.t !== 'id') {
+      // habits from other languages: a == b, a += 1
+      const prev = this.toks[this.p - 1], name = this.toks[this.p - 2];
+      const v = name?.t === 'id' ? name.v : 'a';
+      if (this.isOp('=') && prev && this.isOp('=', prev)) this.err('One = is enough, also in a comparison: if a = 1 then');
+      if (this.isOp('=') && prev?.t === 'op' && '+-*/'.includes(prev.v)) {
+        const also = prev.v === '+' ? `, or increase ${v} by ...` : prev.v === '-' ? `, or decrease ${v} by ...` : '';
+        this.err(`Write ${v} = ${v} ${prev.v} ...${also}`);
+      }
+      this.err(`Expected a number or a name but found ${this.desc(t)}`);
+    }
+    const w = t.v;
+    if (w.startsWith('c_')) {
+      const c = COLOURS[w.slice(2).replace('gray', 'grey')];
+      if (c === undefined) this.err(`There's no colour called ${w.toUpperCase()}. The colours are C_BLACK, C_WHITE, C_RED, C_CYAN, C_PURPLE, C_GREEN, C_BLUE, C_YELLOW, C_ORANGE, C_BROWN, C_LIGHT_RED, C_DARK_GREY, C_GREY, C_LIGHT_GREEN, C_LIGHT_BLUE and C_LIGHT_GREY`);
+      this.p++;
+      return { ...at, k: 'num', v: c };
+    }
+    if (NAMED[w] !== undefined) { this.p++; return { ...at, k: 'num', v: NAMED[w] }; }
+    if (w === 'random' && this.isId('seed', this.peek())) { this.p += 2; return { ...at, k: 'seed' }; }
+    if (w === 'key') { this.p++; return { ...at, k: 'key' }; }
+    if (READINGS.includes(w)) { this.p++; return { ...at, k: 'call', name: w, args: [] }; }
+    if ((w === 'address' || w === 'size') && this.isId('of', this.peek())) {
+      this.p += 2;
+      const n = this.anyName('the name of an included file');
+      return { ...at, k: 'call', name: w === 'address' ? '$address' : '$size', args: [{ line: n.line, col: n.col, k: 'var', name: n.v }] };
+    }
+    if (w === 'mouse' && this.peek().t === 'id' && ['x', 'y', 'left', 'right', 'button'].includes(String(this.peek().v))) {
+      this.p += 2;
+      const d = String(this.toks[this.p - 1].v);
+      if (d === 'left' || d === 'right') this.expectId('button');
+      return { ...at, k: 'call', name: d === 'x' ? '$mousex' : d === 'y' ? '$mousey' : d === 'right' ? '$mouser' : '$mousel', args: [] };
+    }
+    if (w === 'file' && this.isId('exists', this.peek())) {
+      this.p += 2;
+      this.expectOp('(');
+      const n = this.expr(true);
+      this.expectOp(')');
+      return { ...at, k: 'call', name: '$exists', args: [n] };
+    }
+    if (w === 'disk' && this.peek().t === 'id' && ['error', 'message$'].includes(String(this.peek().v))) {
+      this.p += 2;
+      return { ...at, k: 'call', name: this.toks[this.p - 1].v === 'error' ? '$derr' : '$dmsg$', args: [] };
+    }
+    if (w === 'reu' && this.isId('size', this.peek())) { this.p += 2; return { ...at, k: 'call', name: '$reusize', args: [] }; }
+    if (w === 'is' && this.isId('ultimate', this.peek())) { this.p += 2; return { ...at, k: 'call', name: '$isult', args: [] }; }
+    if (w === 'ultimate' && this.peek().t === 'id' && ['reply$', 'status$', 'time$', 'model$', 'error', 'reply'].includes(String(this.peek().v))) {
+      this.p += 2;
+      const d = String(this.toks[this.p - 1].v);
+      if (d === 'reply') {
+        if (this.acceptId('size')) return { ...at, k: 'call', name: '$ulen', args: [] };
+        return { ...at, k: 'call', name: '$ubyte', args: [this.bracketed('which byte of the reply (0 is the first)')] };
+      }
+      return { ...at, k: 'call', name: ({ 'reply$': '$urep$', 'status$': '$ustat$', 'time$': '$utime$', 'model$': '$umodel$', error: '$uerr' } )[d], args: [] };
+    }
+    if (w === 'paddle' && this.isId('fire', this.peek())) {
+      this.p += 2;
+      return { ...at, k: 'call', name: '$pfire', args: [this.bracketed('a paddle number (1-4)')] };
+    }
+    if (w === 'data' && this.isId('left', this.peek())) { this.p += 2; return { ...at, k: 'call', name: '$dleft', args: [] }; }
+    if (w === 'joy') {
+      this.p++;
+      const d = this.tok.t === 'id' ? this.tok.v : '';
+      if (d === 'x' || d === 'y') {
+        this.p++;
+        const port = this.bracketed('a joystick port (1 or 2)');
+        const dir = (dir)=> ({ ...at, k: 'joy', dir, port });
+        // true is -1, so left - right is -1, 0 or 1
+        return { ...at, k: 'bin', op: '-', l: dir(d === 'x' ? 'left' : 'up'), r: dir(d === 'x' ? 'right' : 'down') };
+      }
+      if (!['up', 'down', 'left', 'right', 'fire'].includes(d)) this.err('Expected joy up(p), joy down(p), joy left(p), joy right(p), joy fire(p), joy x(p) or joy y(p), with p the port (1 or 2)');
+      this.p++;
+      return { ...at, k: 'joy', dir: d , port: this.bracketed('a joystick port (1 or 2)') };
+    }
+    if (w === 'sprite') {
+      this.p++;
+      const d = this.tok.t === 'id' ? this.tok.v : '';
+      if (d === 'hits') { this.p++; this.expectOp('('); const a = this.expr(); this.expectOp(','); const b = this.expr(); this.expectOp(')'); return { ...at, k: 'hits', a, b }; }
+      if (d === 'at') { this.p++; this.expectId('edge'); return { ...at, k: 'sprite', prop: 'edge', n: this.bracketed('a sprite number (0-7)') }; }
+      const props= { x: 'x', y: 'y', colour: 'colour', color: 'colour', shape: 'shape', moving: 'moving', hit: 'hit' };
+      if (!props[d]) this.err('Expected sprite x(n), sprite y(n), sprite colour(n), sprite shape(n), sprite moving(n), sprite hit(n), sprite hits(a, b) or sprite at edge(n)');
+      this.p++;
+      return { ...at, k: 'sprite', prop: props[d], n: this.bracketed('a sprite number (0-7)') };
+    }
+    if (w === 'border' || w === 'ink') { this.p++; return { ...at, k: 'reg', which: w }; }
+    if (w === 'background' && this.isId('hit', this.peek())) { this.p += 2; return { ...at, k: 'bghit', n: this.bracketed('a sprite number (0-7)') }; }
+    if (w === 'background') {
+      this.p++;
+      let idx;
+      if (this.acceptOp('(')) { idx = this.expr(); this.expectOp(')'); }
+      return { ...at, k: 'reg', which: 'background', idx };
+    }
+    if (BUILTINS[w]) {
+      this.p++;
+      if (!this.isOp('(')) this.err(`"${w}" needs its value in brackets, like ${w}(10)`);
+      const args = this.argList();
+      const [lo, hi] = BUILTINS[w];
+      if (args.length < lo || args.length > hi) this.err(lo === hi ? `"${w}" takes ${lo} value${lo > 1 ? 's' : ''}` : `"${w}" takes at least ${lo} value${lo > 1 ? 's' : ''}`, t);
+      return { ...at, k: 'call', name: w, args };
+    }
+    if (this.consts.has(w)) { this.p++; return { ...at, k: 'num', v: this.consts.get(w) }; }
+    const n = this.name('a value');
+    if (this.isOp('(')) return { ...at, k: 'call', name: n.v, args: this.argList() };
+    return { ...at, k: 'var', name: n.v };
+  }
+}
+
+/** The value of an expression made only of fixed numbers, else undefined. Wraps to 16 bits like the C64 does. */
+export function foldConst(e){
+  const w = (v) => ((v & 0xffff) ^ 0x8000) - 0x8000;
+  switch (e.k) {
+    case 'num': return w(e.v);
+    case 'un': {
+      const v = foldConst(e.e);
+      if (v === undefined) return undefined;
+      return e.op === '-' ? w(-v) : w(~v);
+    }
+    case 'bin': {
+      const a = foldConst(e.l), b = foldConst(e.r);
+      if (a === undefined || b === undefined) return undefined;
+      switch (e.op) {
+        case '+': return w(a + b);
+        case '-': return w(a - b);
+        case '*': return w(Math.imul(a, b));
+        case '/': return b === 0 ? undefined : w(Math.trunc(a / b));
+        case 'mod': return b === 0 ? undefined : w(a % b);
+        case 'and': return w(a & b);
+        case 'or': return w(a | b);
+        case 'xor': return w(a ^ b);
+        case '<<': return (b & 0xffff) > 15 ? 0 : w(a << b);
+        case '>>': return (b & 0xffff) > 15 ? (a < 0 ? -1 : 0) : w(a >> b);
+        case '=': return a === b ? -1 : 0;
+        case '<>': return a !== b ? -1 : 0;
+        case '<': return a < b ? -1 : 0;
+        case '>': return a > b ? -1 : 0;
+        case '<=': return a <= b ? -1 : 0;
+        case '>=': return a >= b ? -1 : 0;
+      }
+      return undefined;
+    }
+    case 'call': {
+      if (e.name === 'hi' || e.name === 'lo' || e.name === 'abs' || e.name === 'sgn') {
+        const v = foldConst(e.args[0]);
+        if (v === undefined) return undefined;
+        if (e.name === 'hi') return ((v & 0xffff) >> 8);
+        if (e.name === 'lo') return v & 0xff;
+        if (e.name === 'abs') return w(Math.abs(v));
+        return Math.sign(v);
+      }
+      if (e.name === 'min' || e.name === 'max') {
+        const a = foldConst(e.args[0]), b = foldConst(e.args[1]);
+        if (a === undefined || b === undefined) return undefined;
+        return e.name === 'min' ? Math.min(a, b) : Math.max(a, b);
+      }
+      return undefined;
+    }
+  }
+  return undefined;
+}

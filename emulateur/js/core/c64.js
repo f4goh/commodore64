@@ -1,0 +1,1506 @@
+// The C64 machine: memory map / PLA, bus timing, chip wiring, media,
+// "Ultimate" extensions (REU, turbo, dual SID, command interface) and
+// the debugger hooks.
+
+import { CPU6510 } from './cpu.js';
+import { VICII, PAL, NTSC } from './vic.js';
+import { SID } from './sid.js';
+import { CIA6526 } from './cia.js';
+import { Drive1541, IecBus } from './drive1541.js';
+import { Datasette } from './tape.js';
+import { Cartridge } from './cartridge.js';
+import { REU } from './reu.js';
+import { KeyboardMatrix } from './keyboard.js';
+import { D64, asciiToPetscii } from './d64.js';
+import { UltimateCommandInterface } from './uci.js';
+import { UltimateAudio, SAMPLER_REU_BASE } from './sampler.js';
+import { VirtualDrive } from './vdrive.js';
+
+
+
+
+
+
+
+/** MHz for each $D031 speed index (the Ultimate 64 Elite-II and C64 Ultimate table) */
+export const TURBO_INDEX_MHZ = [1, 2, 3, 4, 6, 8, 10, 12, 14, 16, 20, 24, 32, 40, 48, 64];
+
+/**
+ * CPU cycles per phi2 cycle for a turbo speed. The Ultimate's "64 MHz" measures
+ * 63 CPU cycles per phi2 on a C64 Ultimate / U64 Elite-II; the other speeds run as labelled.
+ */
+export function turboCyclesPerPhi2(mhz){ return mhz === 64 ? 63 : mhz; }
+
+export const DEFAULT_CONFIG= {
+  video: 'PAL', sidModel: '6581', sid2Address: 0, sid2Model: '8580', reuSize: 0, turbo: 1, badlines: false, turboControl: 'manual',
+  trueDrive: true, driveEnabled: true, uci: false, ultimateAudio: false, sampleRate: 44100,
+};
+
+// memory map segment types
+const M_RAM = 0, M_BASIC = 1, M_KERNAL = 2, M_CHAR = 3, M_IO = 4, M_ROML = 5, M_ROMH = 6, M_OPEN = 7;
+
+
+
+export const BP = { EXEC: 1, READ: 2, WRITE: 4 };
+
+
+
+/** For a tool that remembers bytes of RAM (drawing in the debugger): when they are no longer what it knew. */
+
+
+export class C64 {
+  memoryWatcher= null;
+  config= { ...DEFAULT_CONFIG };
+  ram = new Uint8Array(0x10000);
+  colorRam = new Uint8Array(0x400);
+  basic = new Uint8Array(0x2000);
+  kernal = new Uint8Array(0x2000);
+  chargen = new Uint8Array(0x1000);
+  hasRoms = false;
+
+  cpu;
+  vic;
+  sid;
+  sid2= null;
+  cia1;
+  cia2;
+  iec = new IecBus();
+  drive;
+  tape = new Datasette();
+  cart= null;
+  reu= null;
+  /**
+   * Ultimate hardware the running program has used since the last reset: set
+   * up an REU transfer ($DF02-$DF0A), written the U64 turbo register ($D031),
+   * or sent the command interface something ($DF1C/$DF1D). Set whether or not
+   * that hardware is switched on, so the UI can say a program wants it.
+   */
+  ultimateUse = { reu: false, turbo: false, uci: false, audio: false };
+  /** sampler channels whose start address was set in REU memory (how a program playing samples looks) */
+  samplerArmed = 0;
+  uci = new UltimateCommandInterface();
+  sampler = new UltimateAudio();
+  keyboard = new KeyboardMatrix();
+  /** joystick bits: 1 up, 2 down, 4 left, 8 right, 16 fire */
+  joy1 = 0; joy2 = 0;
+  /** second fire button (C64GS style) held on each port: it ties POTX to +5V, so $D419 reads $00 */
+  joy1Button2 = false; joy2Button2 = false;
+  /**
+   * 1351 mouse (proportional mode): the control port it is plugged into (0 = none)
+   * and its position counters. The SID's POTX/POTY read bits 1-6 of them while
+   * CIA1 port A bits 6/7 select that port; its buttons arrive as joy bits.
+   */
+  mousePort = 0;
+  mouseX = 0; mouseY = 0;
+  /** a pair of paddles: the control port they're in (0 = none) and where each is turned (0-255) */
+  paddlePort = 0;
+  paddleA = 128; paddleB = 128;
+
+  cycles = 0;
+  /** debugger: sees every SID register write (chip 0 = $D400, 1 = second SID) */
+  sidTap;
+  /** CPU cycles per phi2 cycle */
+  turbo = 1;
+  /** the speed as labelled (MHz) */
+  turboMhz = 1;
+  /** the CPU halts while BA is low */
+  baStall = true;
+  // turbo registers: $D031 speed (MHz, -1 = settings) and badline timing
+  // (null = settings), and the $D030 turbo enable bit
+  regMhz = -1;
+  regBadlines= null;
+  regTurboOn = true;
+  /** interrupt lines changed since the CPU last sampled them */
+  linesChanged = true;
+  turboSub = 0;
+  driveTarget = 0;
+  driveRatio = 1000000 / 985248;
+  cpuPortDir = 0x2f;
+  cpuPortData = 0x37;
+  readMap = new Uint8Array(16);
+  ultimax = false;
+  /** Ultimax as the VIC sees it */
+  vicUltimax = false;
+  /** the freeze button is down and its NMI hasn't been taken yet: frames left until it's let go */
+  freezeWait = 0;
+  /** the program keeps the NMI line busy, so the freeze button did nothing */
+  onFreezeBlocked= () => {};
+  /** a GMod2 in flash mode takes writes from $8000 up */
+  cartWrites = false;
+  vicBankBase = 0;
+  vicCharRom = true;
+
+  /** Fast virtual drive (KERNAL traps) disk image. */
+  vdisk= null;
+  vdiskName = '';
+
+  // ---- debugger ----
+  bpFlags = new Uint8Array(0x10000);
+  breakpoints= [];
+  nextBpId = 1;
+  watchActive = false;
+  execBpActive = false;
+  stop= null;
+  heat = false;
+  get heatEnabled(){ return this.heat; }
+  set heatEnabled(v) { this.heat = v; this.updateMemHooks(); }
+  updateMemHooks(){ this.memHooks = this.heat || this.watchActive || !!this.writeTrace; }
+  /** watchpoints or the heatmap need to see every memory access */
+  memHooks = false;
+  /** CPU writes so far; a loop that writes nothing can be skipped (see runFrame) */
+  writes = 0;
+  heatRead = new Uint8Array(0x10000);
+  heatWrite = new Uint8Array(0x10000);
+  heatExec = new Uint8Array(0x10000);
+  historyEnabled = false;
+  historySize = 4096;
+  history = new Uint32Array(4096 * 3); // pc|op, a|x|y|s, p|cycle
+  historyPos = 0;
+  historyCount = 0;
+  rasterBreakLines = new Set();
+  /** stop when any interrupt sequence begins */
+  breakOnIrq = false;
+  breakOnJam = true;
+  labels = new Map();
+
+  // ---- autostart / typing ----
+  typeQueue= [];
+  /** direct: debug start - jump to this address ('auto' = the BASIC SYS target or the load address) instead of typing RUN/SYS */
+  autostart= null;
+  /** true while autostart wants warp speed (load in progress) */
+  autostartWarp = false;
+  frameCount = 0;
+  onLog= () => {};
+
+  constructor() {
+    this.cpu = new CPU6510(this);
+    this.vic = new VICII(this);
+    this.sid = new SID();
+    this.cia1 = new CIA6526('CIA1', {
+      readA: (out) => {
+        // port A: keyboard columns (reverse scan) + joystick 2
+        const rows = this.cia1.portBOut() & ~this.joy1 & 0xff;
+        return out & this.keyboard.scanCols(rows) & ~this.joy2 & 0xff;
+      },
+      readB: (out) => {
+        const cols = this.cia1.portAOut() & ~this.joy2 & 0xff;
+        return out & this.keyboard.scanRows(cols) & ~this.joy1 & 0xff;
+      },
+    });
+    this.cia2 = new CIA6526('CIA2', {
+      readA: (out) => {
+        let v = out & 0x3f;
+        // with the 1541 switched off (fast virtual drive) nothing else is on the bus: no device
+        // answers ATN, so the KERNAL says DEVICE NOT PRESENT instead of waiting for ever
+        const drive = this.drive.enabled;
+        if (!(drive ? this.iec.clk : this.iec.c64Clk)) v |= 0x40;
+        if (!(drive ? this.iec.data : this.iec.c64Data)) v |= 0x80;
+        return v;
+      },
+      readB: (out) => out,
+      writeA: (out) => {
+        this.iec.c64Atn = !!(out & 0x08);
+        this.iec.c64Clk = !!(out & 0x10);
+        this.iec.c64Data = !!(out & 0x20);
+        this.drive.via1.setCA1(this.iec.atn);
+        const bank = 3 - (out & 3);
+        this.vicBankBase = bank << 14;
+        this.vicCharRom = (bank & 1) === 0;
+      },
+    });
+    this.cia1.onIrq = (a) => this.setIrq(2, a);
+    this.cia2.onIrq = (a) => this.setNmi(1, a);
+    this.vic.onIrq = (a) => this.setIrq(1, a);
+    this.drive = new Drive1541(this.iec);
+    this.tape.onPulse = () => this.cia1.flag();
+    this.uci.machine = this;
+    this.vdrive.disk = () => this.vdisk;
+    this.vdrive.onWrite = () => { this.vdiskDirty = true; };
+    this.vdrive.onLog = (m) => this.onLog(m);
+    this.sampler.onIrq = (a) => this.setIrq(8, a);
+    this.sampler.mem = (a) => {
+      const reu = this.reu;
+      return reu && a >= SAMPLER_REU_BASE ? reu.ram[(a - SAMPLER_REU_BASE) & reu.mask] : 0;
+    };
+    this.updateMap();
+  }
+
+  /** Test harness hook: VICE's debug cartridge, where test programs write their exit code to $D7FF. */
+  debugCart= null;
+
+  setIrq(bit, active){
+    if (active) this.cpu.irqLines |= bit; else this.cpu.irqLines &= ~bit;
+    this.linesChanged = true;
+  }
+  setNmi(bit, active){
+    if (active) this.cpu.nmiLines |= bit; else this.cpu.nmiLines &= ~bit;
+    this.linesChanged = true;
+  }
+
+  loadRoms(r){
+    this.basic.set(r.basic.subarray(0, 0x2000));
+    this.kernal.set(r.kernal.subarray(0, 0x2000));
+    this.chargen.set(r.chargen.subarray(0, 0x1000));
+    if (r.dos1541) this.drive.loadRom(r.dos1541);
+    this.hasRoms = true;
+  }
+
+  applyConfig(c){
+    const prev = this.config;
+    this.config = { ...this.config, ...c };
+    const cfg = this.config;
+    this.turboSub = 0;
+    if (prev.turbo !== cfg.turbo || prev.badlines !== cfg.badlines || prev.turboControl !== cfg.turboControl) this.clearTurboRegs();
+    else this.applySpeed();
+    if (prev.video !== cfg.video || !this.vic.model) this.vic.setModel(cfg.video === 'PAL' ? PAL : NTSC);
+    const clock = this.clockHz;
+    this.sid.model = cfg.sidModel;
+    this.sid.configure(clock, cfg.sampleRate);
+    if (cfg.sid2Address) {
+      if (!this.sid2) { this.sid2 = new SID(); this.sid2.lastClock = this.cycles; }
+      this.sid2.model = cfg.sid2Model;
+      this.sid2.configure(clock, cfg.sampleRate);
+    } else this.sid2 = null;
+    this.sampler.configure(clock, cfg.sampleRate);
+    if (prev.ultimateAudio && !cfg.ultimateAudio) this.sampler.reset();
+    if (cfg.reuSize) {
+      if (!this.reu || this.reu.sizeKB !== cfg.reuSize) {
+        this.reu = new REU(cfg.reuSize);
+        this.reu.onIrq = (a) => this.setIrq(4, a);
+      }
+    } else this.reu = null;
+    this.driveRatio = 1000000 / clock;
+    const todPeriod = Math.round(clock / 10);
+    this.cia1.todPeriod = todPeriod; this.cia2.todPeriod = todPeriod;
+    this.drive.enabled = cfg.driveEnabled && cfg.trueDrive && this.drive.hasRom;
+  }
+
+  /** CPU speed and badline timing from the settings, as changed by the turbo registers */
+  applySpeed(){
+    const cfg = this.config;
+    if (!this.regTurboOn) { this.turbo = this.turboMhz = 1; this.baStall = true; return; }
+    this.turboMhz = Math.max(1, this.regMhz > 0 ? this.regMhz : cfg.turbo);
+    this.turbo = turboCyclesPerPhi2(this.turboMhz);
+    const badlines = this.regBadlines ?? cfg.badlines;
+    this.baStall = this.turbo === 1 && this.regBadlines === null ? true : badlines;
+    if (this.turboSub >= this.turbo) this.turboSub = 0;
+  }
+
+  clearTurboRegs(){
+    // With the Turbo Enable Bit the Ultimate comes out of reset at 1 MHz, like a
+    // C128 with $D030 = 0: the KERNAL (and its disk routines) run at normal speed
+    // until a program sets $D030 bit 0. The other modes start at the set speed.
+    this.regMhz = -1; this.regBadlines = null; this.regTurboOn = this.config.turboControl !== 'enableBit';
+    this.applySpeed();
+  }
+
+  /** Current CPU speed in MHz (the setting, or what a program set through $D030/$D031). */
+  get cpuMhz(){ return this.turboMhz; }
+  /** Whether the CPU currently halts for badlines and sprite DMA. */
+  get badlineStalls(){ return this.baStall; }
+
+  /** $D030/$D031 read, or -1 when the turbo control setting doesn't map that register. */
+  readTurboReg(addr){
+    const mode = this.config.turboControl;
+    if (addr === 0xd031) {
+      if (mode === 'manual') return -1;
+      let idx = 0;
+      while (idx < 15 && TURBO_INDEX_MHZ[idx + 1] <= this.turboMhz) idx++;
+      return idx | (this.baStall ? 0 : 0x80);
+    }
+    if (mode !== 'enableBit') return -1;
+    return 0xfe | (this.turbo > 1 ? 1 : 0);
+  }
+
+  writeTurboReg(addr, v){
+    const mode = this.config.turboControl;
+    if (addr === 0xd031) {
+      if (mode === 'manual') return false;
+      this.regMhz = TURBO_INDEX_MHZ[v & 15];
+      this.regBadlines = !(v & 0x80);
+    } else {
+      if (mode !== 'enableBit') return false;
+      this.regTurboOn = !!(v & 1);
+    }
+    this.applySpeed();
+    return true;
+  }
+
+  get clockHz(){ return this.config.video === 'PAL' ? 985248 : 1022727; }
+  get fps(){ return this.clockHz / (this.vic.model.cyclesPerLine * this.vic.model.lines); }
+
+  hardReset(){
+    // RAM power-on pattern (alternating $00/$FF blocks like real hardware)
+    for (let i = 0; i < 0x10000; i++) this.ram[i] = (i & 0x40) ? 0xff : 0x00;
+    for (let i = 0; i < 0x400; i++) this.colorRam[i] = (i * 7) & 0x0f;
+    this.reset();
+  }
+
+  reset(){
+    this.memoryWatcher?.onReset();
+    this.codeMap?.fill(0);
+    this.vdrive?.reset();
+    this.ultimateUse = { reu: false, turbo: false, uci: false, audio: false };
+    this.samplerArmed = 0;
+    this.cpuPortDir = 0x2f; this.cpuPortData = 0x37;
+    this.cia1.reset(); this.cia2.reset();
+    this.cia2.ports.writeA(this.cia2.portAOut());
+    this.vic.reset();
+    this.sid.reset(); this.sid2?.reset();
+    this.reu?.reset();
+    this.cart?.reset(); this.freezeWait = 0; this.cpu.onVector = null;
+    this.uci.reset();
+    this.sampler.reset();
+    this.clearTurboRegs();
+    this.cpu.irqLines = 0; this.cpu.nmiLines = 0; this.linesChanged = true;
+    this.keyboard.clear();
+    this.typeQueue = [];
+    this.updateMap();
+    this.cpu.reset();
+    this.drive.reset();
+    this.driveTarget = this.drive.clock;
+    this.stop = null;
+  }
+
+  // ------------------------------------------------------------ memory map
+  updateMap(){
+    const port = (this.cpuPortData | ~this.cpuPortDir) & 7;
+    const loram = port & 1, hiram = port & 2, charen = port & 4;
+    const exrom = this.cart ? this.cart.exrom : 1;
+    const game = this.cart ? this.cart.game : 1;
+    const m = this.readMap;
+    m.fill(M_RAM);
+    this.ultimax = !game && !!exrom;
+    this.vicUltimax = this.ultimax && !this.cart.vicSeesRam;
+    this.cartWrites = !!this.cart?.flashWrite;
+    if (this.ultimax) {
+      for (let i = 1; i < 16; i++) m[i] = M_OPEN;
+      m[8] = m[9] = M_ROML;
+      m[0xd] = M_IO;
+      m[0xe] = m[0xf] = M_ROMH;
+      return;
+    }
+    if (!exrom && loram && hiram) m[8] = m[9] = M_ROML;
+    if (!exrom && !game) { if (hiram) m[0xa] = m[0xb] = M_ROMH; }
+    else if (loram && hiram) m[0xa] = m[0xb] = M_BASIC;
+    if (hiram) m[0xe] = m[0xf] = M_KERNAL;
+    if (loram || hiram) m[0xd] = charen ? M_IO : M_CHAR;
+  }
+
+  /** Cartridge EXROM/GAME changed */
+  cartLinesChanged(){ this.updateMap(); }
+
+  attachCartridge(c){
+    this.cart = c;
+    if (c) { c.onLinesChanged = () => this.updateMap(); c.now = () => this.cycles; c.onStatusRead = () => { this.writes++; }; c.onNmi = (a) => this.setNmi(4, a); c.hostRam = this.ram; }
+    this.freezeWait = 0; this.setNmi(4, false);
+    this.updateMap();
+  }
+
+  /** The freeze button of an Action Replay or Final Cartridge III. False when no freezer is in. */
+  freeze(){
+    if (!this.cart?.canFreeze) return false;
+    if (this.freezeWait || this.cart.nmi) return true;
+    this.freezeWait = 3;
+    this.setNmi(4, true);
+    this.cpu.onVector = (vec) => {
+      if (vec !== 0xfffa || !this.freezeWait) return;
+      // the map changes only now: the program's last instruction and the stack writes see its own memory
+      this.freezeWait = 0; this.cpu.onVector = null;
+      if (this.cart) { this.cart.nmi = true; this.cart.freeze(); }
+    };
+    return true;
+  }
+  /** once a frame: an NMI that never comes (the line is held low by another source) is given up */
+  checkFreeze(){
+    if (!this.freezeWait || --this.freezeWait) return;
+    this.cpu.onVector = null;
+    this.setNmi(4, false);
+    this.onFreezeBlocked();
+  }
+
+  get kernalMapped(){ return this.readMap[0xf] === M_KERNAL; }
+  /**
+   * Last frame: the 1541 motor ran while the CPU was mostly in KERNAL ROM, i.e. a
+   * plain LOAD. Demo/game loaders run from RAM, often with music and effects going,
+   * so auto warp keys off this rather than the motor alone.
+   */
+  kernalDiskLoad = false;
+  loadSamples = 0;
+  kernalLoadSamples = 0;
+
+  // VIC memory interface
+  vicAbs(addr){
+    addr &= 0x3fff;
+    if (!this.vicUltimax && this.vicCharRom && (addr & 0x3000) === 0x1000) return -1;
+    return this.vicBankBase | addr;
+  }
+  vicRead(addr){
+    addr &= 0x3fff;
+    if (this.vicUltimax) {
+      if ((addr & 0x3000) === 0x3000 && this.cart) return this.cart.readRomh(addr | 0x1000);
+    } else if (this.vicCharRom && (addr & 0x3000) === 0x1000) {
+      return this.chargen[addr & 0x0fff];
+    }
+    return this.ram[this.vicBankBase | addr];
+  }
+
+  // ---------------------------------------------------------------- timing
+  /** Advance the whole machine by one phi2 cycle. */
+  cycle(){
+    if (++this.turboSub < this.turbo) {
+      // turbo cycles between phi2 cycles don't clock the chips, so the
+      // interrupt lines only change when the CPU itself touches I/O; sampling
+      // again with unchanged lines would give the same result
+      if (this.linesChanged) { this.linesChanged = false; this.cpu.sampleInterrupts(); }
+      return;
+    }
+    this.turboSub = 0;
+    this.cpu.sampleInterrupts();
+    this.linesChanged = false;
+    this.vic.clock();
+    this.cia1.clock();
+    this.cia2.clock();
+    if (this.cart && this.cart.hwType === 10) this.cart.clock();
+    this.cycles++;
+    if (this.drive.enabled) {
+      this.driveTarget += this.driveRatio;
+      // the CPU samples port inputs mid-cycle: drive writes from the second half of
+      // this cycle are seen next cycle (fast 2-bit loaders rely on that half cycle)
+      if (this.drive.clock < this.driveTarget - 0.5) this.drive.runTo(this.driveTarget - 0.5);
+      if ((this.cycles & 63) === 0 && this.drive.motor) {
+        this.loadSamples++;
+        if (this.cpu.pc >= 0xe000 && this.kernalMapped) this.kernalLoadSamples++;
+      }
+    }
+    if (this.tape.playing) {
+      this.tape.motor = !(this.cpuPortData & this.cpuPortDir & 0x20);
+      this.tape.clock(1);
+    }
+  }
+
+  /**
+   * Turbo: the CIAs and IO1/IO2 sit on the 1 MHz bus, so an access to them waits
+   * for the next phi2 cycle (VIC, SID and colour RAM answer at the turbo clock).
+   */
+  busWait(){ this.turboSub = this.turbo - 1; }
+
+  read(addr){
+    // a read waits while BA is low; in turbo the rest of the phi2 cycle is lost too
+    if (this.baStall && this.vic.ba) {
+      this.turboSub = this.turbo - 1; this.cycle();
+      // the CPU wants the IRQ state from the first waiting cycle (CLI / SEI timing)
+      this.cpu.stalled = true; this.cpu.stallIrq = this.cpu.irqSampled;
+      while (this.vic.ba) { this.turboSub = this.turbo - 1; this.cycle(); }
+    }
+    if (this.turbo > 1 && addr >= 0xdc00 && addr < 0xe000 && this.readMap[0xd] === M_IO) this.busWait();
+    this.cycle();
+    if (this.memHooks) {
+      if (this.watchActive) this.checkWatch(addr, false, 0);
+      if (this.heat) this.heatRead[addr] = 255;
+    }
+    return this.readMem(addr);
+  }
+
+  write(addr, v){
+    this.writes++;
+    if (this.turbo > 1 && addr >= 0xdc00 && addr < 0xe000 && this.readMap[0xd] === M_IO) this.busWait();
+    this.cycle();
+    if (this.memHooks) {
+      if (this.watchActive) this.checkWatch(addr, true, v);
+      if (this.heat) this.heatWrite[addr] = 255;
+      if (this.writeTrace && this.writeTrace.addrs[addr]) this.writeTrace.hit(addr, v, this.cpu.lastPc);
+    }
+    this.writeMem(addr, v);
+    // REU $FF00 trigger: a command armed without bit 4 runs after the CPU's next
+    // write to $FF00 (the write itself still lands), as on the 1700/1764/1750
+    if (addr === 0xff00 && this.reu?.armed) this.reuTransfer();
+  }
+
+  /** `peek`: the debugger is looking; a cartridge chip's status must not move on */
+  readMem(addr, peek = false){
+    if (addr < 2) return addr === 0 ? this.cpuPortDir : this.readPort();
+    switch (this.readMap[addr >> 12]) {
+      case M_RAM: return this.ram[addr];
+      case M_BASIC: return this.basic[addr & 0x1fff];
+      case M_KERNAL: return this.kernal[addr & 0x1fff];
+      case M_CHAR: return this.chargen[addr & 0x0fff];
+      case M_IO: return this.readIO(addr);
+      case M_ROML: return this.cart ? (peek ? this.cart.readRoml(addr) : this.cart.cpuRoml(addr)) : this.ram[addr];
+      case M_ROMH: return this.cart ? (peek ? this.cart.readRomh(addr) : this.cart.cpuRomh(addr)) : this.ram[addr];
+      default: return this.vic.lastBus;
+    }
+  }
+
+  readPort(){
+    const sense = this.tape.senseLow ? 0 : 0x10;
+    const inputs = 0x07 | sense;
+    return ((this.cpuPortData & this.cpuPortDir) | (inputs & ~this.cpuPortDir)) & 0xff;
+  }
+
+  writeMem(addr, v){
+    if (addr < 2) {
+      if (addr === 0) this.cpuPortDir = v; else this.cpuPortData = v;
+      this.ram[addr] = this.vic.lastBus; // writes to $00/$01 store the VIC's last fetched byte in RAM
+      this.updateMap();
+      this.tape.motor = !(this.cpuPortData & this.cpuPortDir & 0x20);
+      return;
+    }
+    const seg = this.readMap[addr >> 12];
+    if (seg === M_IO) { this.writeIO(addr, v); return; }
+    if (this.ultimax && seg !== M_RAM) { this.cart?.writeRom(addr, v); return; } // the cartridge's, or unmapped
+    if (seg === M_ROML && this.cart.hwType === 1) this.cart.writeRom(addr, v); // reaches an Action Replay's RAM as well as the C64's
+    if (this.cartWrites && addr >= 0x8000) { if (addr >> 12 === 0xd) this.writeIO(addr, v); else this.cart.writeRom(addr, v); return; }
+    this.ram[addr] = v;
+  }
+
+  syncSid(){
+    const d = this.cycles - this.sid.lastClock;
+    if (d > 0) { this.sid.clock(d); this.sid.lastClock = this.cycles; }
+    if (this.sid2) {
+      const d2 = this.cycles - this.sid2.lastClock;
+      if (d2 > 0) { this.sid2.clock(d2); this.sid2.lastClock = this.cycles; }
+    }
+    const d3 = this.cycles - this.sampler.lastClock;
+    if (d3 > 0) { if (this.config.ultimateAudio) this.sampler.clock(d3); this.sampler.lastClock = this.cycles; }
+  }
+
+  /** Nothing in the cartridge port answers at $DExx/$DFxx: no cartridge, or a freezer that is switched off. */
+  get portFree(){ return !this.cart || this.cart.disabled; }
+
+  /** Ultimate Audio registers at this address? (only without a cartridge, like the UCI) */
+  isSampler(addr){
+    return this.config.ultimateAudio && this.portFree && addr >= 0xdf20;
+  }
+
+  isSid2(addr){
+    return !!this.sid2 && (addr & 0xffe0) === this.config.sid2Address;
+  }
+
+  readIO(addr){
+    const page = addr >> 8;
+    if (page <= 0xd3) {
+      if (addr === 0xd030 || addr === 0xd031) { const t = this.readTurboReg(addr); if (t >= 0) return t; }
+      return this.vic.read(addr);
+    }
+    if (page <= 0xd7) {
+      this.syncSid();
+      if (this.isSid2(addr)) return this.sid2.read(addr);
+      if ((addr & 0x1f) === 0x19 || (addr & 0x1f) === 0x1a) this.updatePots();
+      return this.sid.read(addr);
+    }
+    if (page <= 0xdb) return (this.colorRam[addr & 0x3ff] & 0x0f) | (this.vic.lastBus & 0xf0);
+    if (page === 0xdc) return this.cia1.read(addr);
+    if (page === 0xdd) return this.cia2.read(addr);
+    if (page === 0xde) {
+      if (this.isSid2(addr)) { this.syncSid(); return this.sid2.read(addr); }
+      const v = this.cart?.readIO1(addr, this.vic.lastBus) ?? this.cart?.readEeprom(this.vic.lastBus);
+      return v ?? this.vic.lastBus;
+    }
+    // $DFxx
+    if (this.config.uci && this.portFree && addr >= 0xdf1c && addr <= 0xdf1f) {
+      this.writes++; // reading the response queues consumes them, so a polling loop isn't idle
+      return this.uci.read(addr);
+    }
+    if (this.isSid2(addr)) { this.syncSid(); return this.sid2.read(addr); }
+    // looking for Ultimate Audio: its version byte (EMUL8R BASIC checks these two before it plays a sample)
+    if ((addr === 0xdf2b || addr === 0xdf3f) && this.portFree) this.ultimateUse.audio = true;
+    if (this.isSampler(addr)) { this.syncSid(); return this.sampler.read(addr); }
+    if (this.reu && !this.cart?.usesIO2) return this.reu.read(addr); // a cartridge that answers here comes before the REU, here and for writes
+    const v = this.cart?.readIO2(addr);
+    return v ?? this.vic.lastBus;
+  }
+
+  /** POTX/POTY of the first SID: the mouse, paddles or second fire button on the port CIA1 port A bits 6/7 select, else nothing ($FF). */
+  updatePots(){
+    const sel = this.cia1.portAOut() >> 6 & 3; // bit 6 = port 1, bit 7 = port 2
+    if (this.mousePort && sel & this.mousePort) {
+      this.sid.potX = (this.mouseX & 0x3f) << 1;
+      this.sid.potY = (this.mouseY & 0x3f) << 1;
+    } else if (this.paddlePort && sel & this.paddlePort) {
+      this.sid.potX = this.paddleA & 0xff;
+      this.sid.potY = this.paddleB & 0xff;
+    } else { this.sid.potX = 0xff; this.sid.potY = 0xff; }
+    if ((sel & 1 && this.joy1Button2) || (sel & 2 && this.joy2Button2)) this.sid.potX = 0;
+  }
+
+  writeIO(addr, v){
+    if (this.ovActive) v = this.applyOverride(addr, v);
+    const page = addr >> 8;
+    if (page <= 0xd3) {
+      if (addr === 0xd030 || addr === 0xd031) {
+        if (addr === 0xd031) this.ultimateUse.turbo = true;
+        if (this.writeTurboReg(addr, v)) return;
+      }
+      // turbo: the write lands at the pixel of this phi2 cycle it was made in
+      this.vic.patchFrom = this.turboSub ? 1 + ((this.turboSub * 8 / this.turbo) | 0) : 1;
+      this.vic.write(addr, v);
+      return;
+    }
+    if (page <= 0xd7) {
+      if (addr === 0xd7ff && this.debugCart) this.debugCart(v);
+      this.syncSid();
+      const two = this.isSid2(addr);
+      if (two) this.sid2.write(addr, v); else this.sid.write(addr, v);
+      if (this.sidTap) this.sidTap(two ? 1 : 0, addr & 0x1f, v);
+      return;
+    }
+    if (page <= 0xdb) { this.colorRam[addr & 0x3ff] = v & 0x0f; return; }
+    if (page === 0xdc) { this.cia1.write(addr, v); return; }
+    if (page === 0xdd) {
+      // an IEC line change takes effect at the end of this cycle: drive accesses
+      // sampling before then (up to half a cycle on) must not see it yet
+      if ((addr & 0x0d) === 0 && this.drive.enabled && this.drive.clock < this.driveTarget + 0.5) this.drive.runTo(this.driveTarget + 0.5);
+      this.cia2.write(addr, v);
+      return;
+    }
+    if (page === 0xde) {
+      if (this.isSid2(addr)) { this.syncSid(); this.sid2.write(addr, v); return; }
+      this.cart?.writeIO1(addr, v);
+      return;
+    }
+    if (addr <= 0xdf1d && !this.cart?.usesIO2) {
+      if (addr >= 0xdf02 && addr <= 0xdf0a) this.ultimateUse.reu = true;
+      else if (addr >= 0xdf1c) this.ultimateUse.uci = true;
+    } else if (addr >= 0xdf20 && this.portFree && !this.isSid2(addr)) {
+      // playing a sample: a channel's start address set in REU memory ($01xxxxxx), then its gate on
+      const ch = 1 << ((addr >> 5) & 7), reg = addr & 0x1f;
+      if (reg === 4) this.samplerArmed = v === 1 ? this.samplerArmed | ch : this.samplerArmed & ~ch;
+      else if (reg === 0 && v & 1 && this.samplerArmed & ch) this.ultimateUse.audio = true;
+    }
+    if (this.config.uci && this.portFree && addr >= 0xdf1c && addr <= 0xdf1f) { this.uci.write(addr, v); return; }
+    if (this.isSid2(addr)) { this.syncSid(); this.sid2.write(addr, v); return; }
+    if (this.isSampler(addr)) { this.syncSid(); this.sampler.write(addr, v); return; }
+    if (this.reu && !this.cart?.usesIO2) {
+      if (this.reu.write(addr, v)) this.reuTransfer();
+      return;
+    }
+    this.cart?.writeIO2(addr, v);
+  }
+
+  reuTransfer(){
+    const reu = this.reu;
+    reu.execute(
+      (a) => this.readMem(a),
+      (a, val) => this.writeMem(a, val),
+      () => { this.cycle(); },
+    );
+  }
+
+  // ---------------------------------------------------- debugger memory access
+  /** Read without side effects, as the CPU currently sees memory. */
+  peek(addr){
+    addr &= 0xffff;
+    if (addr < 2) return addr === 0 ? this.cpuPortDir : this.readPort();
+    const seg = this.readMap[addr >> 12];
+    if (seg === M_IO) {
+      const page = addr >> 8;
+      if (page <= 0xd3) {
+        if (addr === 0xd030 || addr === 0xd031) { const t = this.readTurboReg(addr); if (t >= 0) return t; }
+        return this.vic.peek(addr);
+      }
+      if (page <= 0xd7) return (this.isSid2(addr) ? this.sid2 : this.sid).regs[addr & 0x1f];
+      if (page <= 0xdb) return this.colorRam[addr & 0x3ff] & 0x0f;
+      if (page === 0xdc) return this.cia1.peek(addr);
+      if (page === 0xdd) return this.cia2.peek(addr);
+      if (page === 0xdf && this.isSampler(addr)) return this.sampler.read(addr);
+      if (page === 0xdf && this.cart?.usesIO2) return this.cart.hwType === 32 ? this.cart.ram[addr & 0xff] : 0xff;
+      if (page === 0xdf && this.reu) return this.reu.peek(addr);
+      return 0xff;
+    }
+    return this.readMem(addr, true);
+  }
+  /** Write as the CPU would (including I/O) - used by the monitor. */
+  poke(addr, v){
+    addr &= 0xffff;
+    const seg = this.readMap[addr >> 12];
+    if (seg === M_IO || addr < 2) this.writeMem(addr, v & 0xff);
+    else this.ram[addr] = v & 0xff;
+  }
+
+  /** Read a specific bank: 'cpu' | 'ram' | 'rom' | 'io' | 'drive' */
+  peekBank(bank, addr){
+    addr &= 0xffff;
+    switch (bank) {
+      case 'ram': return this.ram[addr];
+      case 'rom':
+        if (addr >= 0xa000 && addr < 0xc000) return this.basic[addr & 0x1fff];
+        if (addr >= 0xe000) return this.kernal[addr & 0x1fff];
+        if (addr >= 0xd000 && addr < 0xe000) return this.chargen[addr & 0x0fff];
+        return this.ram[addr];
+      case 'drive': return this.drive.peek(addr);
+      case 'vic': return this.vicRead(addr);
+      default: return this.peek(addr);
+    }
+  }
+  pokeBank(bank, addr, v){
+    if (bank === 'ram') this.ram[addr & 0xffff] = v & 0xff;
+    else if (bank === 'drive') this.drive.poke(addr, v);
+    else this.poke(addr, v);
+  }
+
+  // ------------------------------------------------------------ remote tweaks (MCP)
+  /**
+   * Instruction start addresses the CPU has executed since the last reset
+   * (null = not recorded). Tells code from data before anything writes RAM.
+   */
+  codeMap= null;
+
+  /** Record which code writes the flagged addresses (see traceWrites). */
+  writeTrace= null;
+  /** Call `hit` for every CPU write to one of `addrs`; null stops. */
+  traceWrites(addrs, hit){
+    if (!addrs || !hit) this.writeTrace = null;
+    else {
+      const flags = new Uint8Array(0x10000);
+      for (const a of addrs) flags[a & 0xffff] = 1;
+      this.writeTrace = { addrs: flags, hit };
+    }
+    this.updateMemHooks();
+  }
+
+  /**
+   * I/O register overrides: forced bits of VIC / SID registers. A CPU write
+   * keeps its other bits, so the program runs exactly as before and nothing
+   * in RAM changes; clearing one writes back what the program last wrote.
+   * Keys: VIC $00-$3F, SID $400-$41F, second SID $500-$51F.
+   */
+  overrides = new Map();
+  ovMask = new Uint8Array(0x600);
+  ovVal = new Uint8Array(0x600);
+  ovActive = false;
+
+  /** Override key of an I/O address, or -1 if it can't be overridden. */
+  overrideKey(addr){
+    addr &= 0xffff;
+    const page = addr >> 8;
+    if (this.isSid2(addr)) return 0x500 | (addr & 0x1f);
+    if (page >= 0xd0 && page <= 0xd3) return addr & 0x3f;
+    if (page >= 0xd4 && page <= 0xd7) return 0x400 | (addr & 0x1f);
+    return -1;
+  }
+  /** The I/O address of an override key. */
+  overrideAddr(key){
+    return key < 0x400 ? 0xd000 | key : key < 0x500 ? 0xd400 | (key & 0x1f) : this.config.sid2Address | (key & 0x1f);
+  }
+  regAt(key){
+    return key < 0x400 ? this.vic.regs[key] : key < 0x500 ? this.sid.regs[key & 0x1f] : this.sid2?.regs[key & 0x1f] ?? 0;
+  }
+  applyOverride(addr, v){
+    const k = this.overrideKey(addr);
+    if (k < 0) return v;
+    const m = this.ovMask[k];
+    if (!m) return v;
+    const o = this.overrides.get(k);
+    if (o) o.program = v;
+    return (v & ~m) | (this.ovVal[k] & m);
+  }
+  /** Force the `mask` bits of a VIC / SID register to `value`, at once and on every later write. */
+  setOverride(addr, value, mask = 0xff){
+    const k = this.overrideKey(addr);
+    if (k < 0) throw new Error(`$${(addr & 0xffff).toString(16)} is not a VIC or SID register`);
+    const old = this.overrides.get(k);
+    const program = old ? old.program : this.regAt(k);
+    this.overrides.set(k, { value: value & 0xff, mask: mask & 0xff, program });
+    this.ovMask[k] = mask & 0xff; this.ovVal[k] = value & 0xff;
+    this.ovActive = true;
+    this.rewriteReg(k, program);
+    return k;
+  }
+  /** Drop one override (by address) or all; the register gets back what the program last wrote. */
+  clearOverride(addr){
+    const keys = addr === undefined ? [...this.overrides.keys()] : [this.overrideKey(addr)];
+    for (const k of keys) {
+      const o = this.overrides.get(k);
+      if (!o) continue;
+      this.overrides.delete(k);
+      this.ovMask[k] = 0;
+      this.rewriteReg(k, o.program);
+    }
+    this.ovActive = this.overrides.size > 0;
+  }
+  /** Rewrite a register (through the overrides) without clocking the CPU; skips registers where a write has side effects. */
+  rewriteReg(key, v){
+    if (key === 0x12 || key === 0x19 || key === 0x1e || key === 0x1f) return; // raster compare, IRQ acknowledge, collisions
+    if (key >= 0x400 && (key & 0x1f) >= 0x19) return; // SID read-only registers
+    this.writeIO(this.overrideAddr(key), v);
+    const o = this.overrides.get(key);
+    if (o) o.program = v; // keep the program's own value, not the merged one
+  }
+
+  // ------------------------------------------------------------ breakpoints
+  addBreakpoint(kind, start, end = start, condition, temporary = false){
+    const bp= { id: this.nextBpId++, kind, start: start & 0xffff, end: end & 0xffff, enabled: true, condition, temporary, hits: 0 };
+    this.breakpoints.push(bp);
+    this.rebuildBpFlags();
+    return bp;
+  }
+  removeBreakpoint(id){
+    this.breakpoints = this.breakpoints.filter((b) => b.id !== id);
+    this.rebuildBpFlags();
+  }
+  toggleExecBreakpoint(addr){
+    const bp = this.breakpoints.find((b) => b.kind === 'exec' && b.start === addr && b.end === addr && !b.temporary && !b.log);
+    if (bp) this.removeBreakpoint(bp.id); else this.addBreakpoint('exec', addr);
+  }
+  rebuildBpFlags(){
+    this.bpFlags.fill(0);
+    this.rasterBreakLines.clear();
+    let watch = false;
+    this.execBpActive = false;
+    for (const b of this.breakpoints) {
+      if (!b.enabled) continue;
+      if (b.kind === 'raster') { this.rasterBreakLines.add(b.start); continue; }
+      const flag = b.kind === 'exec' ? BP.EXEC : b.kind === 'read' ? BP.READ : b.kind === 'write' ? BP.WRITE : BP.READ | BP.WRITE;
+      if (flag & (BP.READ | BP.WRITE)) watch = true;
+      if (flag & BP.EXEC) this.execBpActive = true;
+      for (let a = b.start; ; a = (a + 1) & 0xffff) { this.bpFlags[a] |= flag; if (a === b.end) break; }
+    }
+    this.watchActive = watch;
+    this.updateMemHooks();
+    this.vic.onLine = this.rasterBreakLines.size ? (line) => {
+      if (this.rasterBreakLines.has(line) && !this.stop) this.stop = { kind: 'raster', line };
+    } : null;
+  }
+
+  checkWatch(addr, write, v){
+    const f = this.bpFlags[addr];
+    if (!(f & (write ? BP.WRITE : BP.READ))) return;
+    for (const b of this.breakpoints) {
+      if (!b.enabled || b.kind === 'exec' || b.kind === 'raster') continue;
+      if (write && b.kind === 'read') continue;
+      if (!write && b.kind === 'write') continue;
+      if (!inRange(addr, b.start, b.end)) continue;
+      if (b.condition && !this.evalCondition(b.condition, write ? v : this.peek(addr))) continue;
+      b.hits++;
+      this.stop = { kind: 'watch', addr, write, value: write ? v : this.peek(addr) };
+      return;
+    }
+  }
+
+  /**
+   * Exec breakpoints at pc: true when one stops the machine (only when `canStop`). Log points run
+   * every time the program gets here, but not again when an RTI comes back to the same place (an
+   * interrupt taken just as the program got here: the check already ran then).
+   */
+  checkExecBp(pc, canStop = true){
+    const back = this.cpu.lastOpcode === 0x40 && !this.cpu.lastWasInterrupt;
+    for (const b of this.breakpoints) {
+      if (!b.enabled || b.kind !== 'exec' || !inRange(pc, b.start, b.end)) continue;
+      if (b.log) {
+        if (back || (b.condition && !this.evalCondition(b.condition, 0))) continue;
+        b.hits++; b.log(); continue;
+      }
+      if (!canStop) continue;
+      if (b.condition && !this.evalCondition(b.condition, 0)) continue;
+      b.hits++;
+      if (b.temporary) this.removeBreakpoint(b.id);
+      return true;
+    }
+    return false;
+  }
+
+  /** the part of a condition evalCondition can't read (it treats those as true), or undefined if all is fine */
+  static conditionError(cond){
+    return cond.split('&&').map((p) => p.trim()).find((p) => !/^([A-Z]+|@\$?[0-9A-F]+)\s*(==|!=|<=|>=|<|>|=)\s*(\$[0-9A-F]+|%[01]+|\d+)$/i.test(p) ||
+      !/^(A|X|Y|SP|S|P|RL|RASTER|CY|V|VALUE|PC|@.*)$/i.test(p.split(/[=!<>]/)[0].trim()));
+  }
+
+  /** Very small condition language: REG op VALUE [&& ...], REG in A X Y SP P RL(raster) CY(cycle) V(value) */
+  evalCondition(cond, value){
+    const regs= {
+      A: this.cpu.a, X: this.cpu.x, Y: this.cpu.y, SP: this.cpu.s, S: this.cpu.s, P: this.cpu.p,
+      RL: this.vic.beamLine, RASTER: this.vic.beamLine, CY: this.vic.cycle, V: value, VALUE: value, PC: this.cpu.pc,
+    };
+    return cond.split('&&').every((part) => {
+      const m = part.trim().match(/^([A-Z]+|@\$?[0-9A-F]+)\s*(==|!=|<=|>=|<|>|=)\s*(\$?[0-9A-F]+|%[01]+|\d+)$/i);
+      if (!m) return true;
+      let lhs;
+      const name = m[1].toUpperCase();
+      if (name.startsWith('@')) lhs = this.peek(parseInt(name.replace(/[@$]/g, ''), 16));
+      else lhs = regs[name] ?? 0;
+      const r = m[3].startsWith('$') ? parseInt(m[3].slice(1), 16) : m[3].startsWith('%') ? parseInt(m[3].slice(1), 2) : parseInt(m[3], 10);
+      switch (m[2]) {
+        case '==': case '=': return lhs === r;
+        case '!=': return lhs !== r;
+        case '<': return lhs < r;
+        case '>': return lhs > r;
+        case '<=': return lhs <= r;
+        case '>=': return lhs >= r;
+      }
+      return true;
+    });
+  }
+
+  // ------------------------------------------------------------ execution
+  stepCount = 0; // >0: stop after N instructions
+  stepOverTarget = -1;
+  stepOutSp = -1;
+  stepDrive = false;
+  trapMap = new Map();
+  /** 1 at trap addresses, so instructions skip the map lookup */
+  trapAt = new Uint8Array(0x10000);
+
+  /** Execute a single instruction with all debug checks; sets `stop` when halted. */
+  execOne(){
+    const cpu = this.cpu;
+    const pc = cpu.pc;
+    if (this.trapAt[pc] && this.kernalMapped) {
+      const trap = this.trapMap.get(pc);
+      if (trap && trap()) return;
+    }
+    if (this.historyEnabled) {
+      const h = this.historyPos * 3;
+      this.history[h] = (pc << 8) | this.peek(pc);
+      this.history[h + 1] = (cpu.a << 24) | (cpu.x << 16) | (cpu.y << 8) | cpu.s;
+      this.history[h + 2] = (cpu.p << 24) | (this.vic.beamLine << 12) | this.vic.cycle;
+      this.historyPos = (this.historyPos + 1) % this.historySize;
+      if (this.historyCount < this.historySize) this.historyCount++;
+    }
+    if (this.heatEnabled) this.heatExec[pc] = 255;
+    if (this.codeMap) this.codeMap[pc] = 1;
+    cpu.step();
+    if (cpu.lastWasInterrupt && this.breakOnIrq && !this.stop) this.stop = { kind: 'irq' };
+    if (cpu.jammed && this.breakOnJam && !this.stop) { this.stop = { kind: 'jam', addr: cpu.pc }; return; }
+    if (this.stepOutSp >= 0 && (cpu.lastOpcode === 0x60 || cpu.lastOpcode === 0x40) && !cpu.lastWasInterrupt && cpu.s > this.stepOutSp) {
+      this.stepOutSp = -1; this.stop = { kind: 'step' };
+    }
+    if (this.stepCount > 0 && --this.stepCount === 0) this.stop = { kind: 'step' };
+    if (this.drive.breakHit) { this.drive.breakHit = false; this.stop = { kind: 'drive-breakpoint', addr: this.drive.cpu.pc }; }
+    if (this.bpFlags[cpu.pc] & BP.EXEC && this.checkExecBp(cpu.pc, !this.stop)) this.stop = { kind: 'breakpoint', addr: cpu.pc };
+  }
+
+  /** Run until the end of the current frame or a debugger stop. */
+  runFrame(){
+    this.stop = null;
+    const vic = this.vic;
+    vic.frameReady = false;
+    if (this.historyEnabled || this.heatEnabled || this.breakOnIrq || this.execBpActive || this.stepOutSp >= 0 || this.stepCount > 0) {
+      // the debugger is open: the same idle loop skipping as below, or a turbo
+      // program waiting for its next frame runs every pass of its wait loop
+      // (64 MHz: ~6x slower than real time). Passes skipped are identical, so
+      // the history keeps one of each; stepping still sees every instruction.
+      const cpu = this.cpu;
+      while (!vic.frameReady) {
+        const pc = cpu.pc;
+        this.execOne();
+        if (this.stop) return this.stop;
+        if (this.turbo > 1 && cpu.pc <= pc && !cpu.lastWasInterrupt && this.idleLoopSkip
+            && this.stepCount === 0 && this.stepOutSp < 0) this.skipIdleLoop();
+      }
+    } else {
+      // execOne without the debugger features that are switched off; at high
+      // turbo speeds the per-instruction checks cost as much as the instruction
+      const cpu = this.cpu, code = this.codeMap;
+      while (!vic.frameReady) {
+        if (this.trapAt[cpu.pc] && this.kernalMapped) {
+          const trap = this.trapMap.get(cpu.pc);
+          if (trap && trap()) { if (this.stop) return this.stop; continue; }
+        }
+        const pc = cpu.pc;
+        if (code) code[pc] = 1;
+        cpu.step();
+        if (cpu.jammed && this.breakOnJam && !this.stop) this.stop = { kind: 'jam', addr: cpu.pc };
+        if (this.drive.breakHit) { this.drive.breakHit = false; this.stop ??= { kind: 'drive-breakpoint', addr: this.drive.cpu.pc }; }
+        if (this.stop) return this.stop;
+        if (this.turbo > 1 && cpu.pc <= pc && !cpu.lastWasInterrupt && this.idleLoopSkip) this.skipIdleLoop();
+      }
+    }
+    this.endOfFrame();
+    return null;
+  }
+
+  // Idle loop skipping. In turbo mode the chips only move every `turbo` CPU
+  // cycles, so a loop that writes nothing and polls I/O (LDA $D012 / CMP / BNE)
+  // sees the same values on every pass until the next phi2 cycle. Once two
+  // passes in a row start from the same CPU state, take the same number of
+  // cycles and write nothing, the passes left before the next phi2 cycle would
+  // all be the same too, so jump the turbo clock over them.
+  /** off only to check that skipping changes nothing */
+  idleLoopSkip = true;
+  loopPc = -1;
+  loopRegs = 0;
+  loopFlags = 0;
+  loopAt = 0;
+  loopLen = 0;
+  loopWrites = 0;
+  loopCycles = 0;
+
+  skipIdleLoop(){
+    const cpu = this.cpu;
+    const at = this.cycles * this.turbo + this.turboSub;
+    const regs = (cpu.a << 24 | cpu.x << 16 | cpu.y << 8 | cpu.s) >>> 0;
+    const flags = cpu.fc | cpu.fz << 1 | cpu.fi << 2 | cpu.fd << 3 | cpu.fv << 6 | cpu.fn << 7;
+    const len = at - this.loopAt;
+    if (cpu.pc === this.loopPc && regs === this.loopRegs && flags === this.loopFlags &&
+        this.writes === this.loopWrites && this.cycles === this.loopCycles && !this.linesChanged) {
+      if (len === this.loopLen) {
+        const passes = Math.floor((this.turbo - 1 - this.turboSub) / len);
+        if (passes > 0) this.turboSub += passes * len;
+      }
+    } else {
+      this.loopPc = cpu.pc; this.loopRegs = regs; this.loopFlags = flags;
+      this.loopWrites = this.writes; this.loopCycles = this.cycles;
+    }
+    this.loopLen = len;
+    this.loopAt = this.cycles * this.turbo + this.turboSub;
+  }
+
+  /** Run for at most `maxCycles` (used for stepping by raster line etc.) */
+  runCycles(maxCycles){
+    this.stop = null;
+    const end = this.cycles + maxCycles;
+    this.vic.frameReady = false; // a frame finished by runFrame has had its endOfFrame
+    while (this.cycles < end) {
+      this.execOne();
+      if (this.vic.frameReady) { this.vic.frameReady = false; this.endOfFrame(); }
+      if (this.stop) return this.stop;
+    }
+    return null;
+  }
+
+  /**
+   * phi2 cycles until the beam is next at `line`/`cycle` (cycle 1-based, as
+   * vic.cycle); a whole frame when it is there now. runCycles() with this runs
+   * to the first instruction boundary at or after that point.
+   */
+  cyclesToBeam(line, cycle){
+    const m = this.vic.model, cpl = m.cyclesPerLine, total = cpl * m.lines;
+    const now = this.vic.beamLine * cpl + this.vic.cycle - 1;
+    const d = (line * cpl + cycle - 1 - now + total) % total;
+    return d === 0 ? total : d;
+  }
+
+  stepInstruction(){
+    this.stepCount = 1;
+    this.stop = null;
+    while (!this.stop) {
+      this.execOne();
+      if (this.vic.frameReady) { this.vic.frameReady = false; this.endOfFrame(); }
+    }
+    this.stepCount = 0;
+    return this.stop;
+  }
+
+  /** Step over JSR (and run whole subroutine). */
+  stepOver(){
+    const op = this.peek(this.cpu.pc);
+    if (op === 0x20) {
+      const ret = (this.cpu.pc + 3) & 0xffff;
+      this.addBreakpoint('exec', ret, ret, undefined, true);
+      return null; // caller resumes running
+    }
+    return this.stepInstruction();
+  }
+  stepOut(){ this.stepOutSp = this.cpu.s; }
+
+  /** RAM bytes held at a value (debugger "freeze"): written back at the end of every frame */
+  freezes = new Map();
+
+  endOfFrame(){
+    this.frameCount++;
+    this.checkFreeze();
+    if (this.freezes.size) for (const [a, v] of this.freezes) this.ram[a] = v;
+    this.kernalDiskLoad = this.kernalLoadSamples * 2 > this.loadSamples;
+    this.loadSamples = this.kernalLoadSamples = 0;
+    this.syncSid();
+    this.processTyping();
+    this.processAutostart();
+    if (this.heatEnabled) decayHeat(this.heatRead, this.heatWrite, this.heatExec);
+  }
+
+  // ---------------------------------------------------------------- typing
+  /** Queue text to type through the KERNAL keyboard buffer (PETSCII). */
+  typeText(text){
+    for (const ch of text) {
+      let c = ch.charCodeAt(0);
+      if (ch === '\n') c = 13;
+      else if (c >= 0x61 && c <= 0x7a) c -= 0x20;
+      this.typeQueue.push(c & 0xff);
+    }
+  }
+  typePetscii(codes){ this.typeQueue.push(...codes); }
+
+  processTyping(){
+    if (!this.typeQueue.length || !this.kernalMapped) return;
+    const n = this.ram[0xc6];
+    const max = Math.min(this.ram[0x289] || 10, 10);
+    if (n >= max) return;
+    let i = n;
+    while (i < max && this.typeQueue.length) {
+      this.ram[0x277 + i] = this.typeQueue.shift();
+      i++;
+      if (this.ram[0x277 + i - 1] === 13) break; // let the editor process each line
+    }
+    this.ram[0xc6] = i;
+  }
+
+  /** Is the KERNAL sitting in the "wait for key" loop of the screen editor? */
+  get atReadyPrompt(){
+    const pc = this.cpu.pc;
+    return this.kernalMapped && pc >= 0xe5cd && pc <= 0xe5d5 && this.ram[0xc6] === 0 && this.typeQueue.length === 0;
+  }
+
+  processAutostart(){
+    const as = this.autostart;
+    if (!as) return;
+    as.frames++;
+    if (as.frames > 50 * 600) { this.autostart = null; this.autostartWarp = false; return; } // give up after 10 minutes
+    const ready = this.atReadyPrompt;
+    if (!ready) as.seenBusy = true;
+    switch (as.stage) {
+      case 'boot':
+        if (ready && as.frames > 10) {
+          if (as.prg && as.direct !== undefined) {
+            this.directStart(as.prg, as.direct);
+            this.autostart = null; this.autostartWarp = false;
+          } else if (as.prg) {
+            this.injectPrg(as.prg, true);
+            this.autostart = null; this.autostartWarp = false;
+          } else if (this.tape.tap) {
+            this.typeText('LOAD\n');
+            this.tape.play();
+            as.stage = 'loading'; as.seenBusy = false;
+          } else {
+            this.typeText(`LOAD"${as.loadName ?? '*'}",8,1\n`);
+            as.stage = 'loading'; as.seenBusy = false;
+          }
+        }
+        break;
+      case 'loading':
+        if (ready && as.seenBusy) {
+          this.typeText('RUN\n');
+          this.autostart = null; this.autostartWarp = false;
+          // PLAY stays down, as on a real datasette: multi-part tapes (Mappy)
+          // load the rest with their own turbo loader after RUN. The motor
+          // ($01 bit 5) decides whether the tape moves.
+        }
+        break;
+    }
+  }
+
+  /** Reset and automatically run a program / disk / tape. */
+  startAutostart(prg, loadName, direct){
+    this.hardReset();
+    this.autostart = { stage: 'boot', prg, loadName, frames: 0, direct };
+    this.autostartWarp = true;
+  }
+
+  /**
+   * Debug start: load a PRG and jump straight to its code, typing nothing. Typing
+   * SYS/RUN echoes into screen RAM ($0400) and the blinking cursor keeps writing
+   * there, which clobbers programs or data loaded at the screen.
+   * Called at the READY prompt. Returns the address jumped to (undefined if it fell back to RUN).
+   */
+  directStart(prg, entry){
+    // stop the cursor blink first, putting back the character under the cursor
+    const ram = this.ram;
+    ram[0xcc] = 1;
+    if (ram[0xcf]) {
+      const scr = ((ram[0xd1] | (ram[0xd2] << 8)) + ram[0xd3]) & 0xffff;
+      ram[scr] = ram[0xce];
+      ram[0xcf] = 0;
+    }
+    const load = this.injectPrg(prg, false);
+    let pc = entry === 'auto' ? basicSysTarget(prg) ?? (load === 0x0801 ? undefined : load) : entry;
+    if (pc === undefined) {
+      this.onLog('Debug start: BASIC program without a SYS line - started with RUN instead');
+      ram[0xcc] = 0;
+      this.typeText('RUN\n');
+      return undefined;
+    }
+    pc &= 0xffff;
+    // as if called by SYS: an RTS from the program lands on BASIC's READY
+    const cpu = this.cpu;
+    const ret = 0xa474 - 1;
+    ram[0x1ff] = ret >> 8; ram[0x1fe] = ret & 0xff;
+    cpu.s = 0xfd;
+    cpu.a = cpu.x = cpu.y = 0;
+    cpu.p = (cpu.p & ~0x0c) | 0x20; // I and D clear
+    cpu.pc = pc;
+    this.onLog(`Debug start: jumped to $${pc.toString(16).padStart(4, '0')} (nothing typed)`);
+    return pc;
+  }
+
+  /** Inject a PRG into memory; optionally RUN it. */
+  injectPrg(prg, run){
+    const load = prg[0] | (prg[1] << 8);
+    const data = prg.subarray(2);
+    for (let i = 0; i < data.length; i++) this.ram[(load + i) & 0xffff] = data[i];
+    this.memoryWatcher?.onRamLoaded(load, data.length);
+    const end = (load + data.length) & 0xffff;
+    if (load === 0x0801 || load === (this.ram[0x2b] | (this.ram[0x2c] << 8))) {
+      // set BASIC pointers (VARTAB, ARYTAB, STREND)
+      for (const zp of [0x2d, 0x2f, 0x31]) { this.ram[zp] = end & 0xff; this.ram[zp + 1] = end >> 8; }
+      this.ram[0xae] = end & 0xff; this.ram[0xaf] = end >> 8;
+      if (run) this.typeText('RUN\n');
+    } else if (run) {
+      // Self-starting loaders overwrite the BASIC idle vector ($0302); an
+      // empty RETURN sends BASIC back to its main loop, which jumps through it.
+      if (load <= 0x0302 && end > 0x0303) this.typeText('\n');
+      else this.typeText(`SYS${load}\n`);
+    }
+    this.onLog(`Loaded PRG $${load.toString(16).padStart(4, '0')}-$${end.toString(16).padStart(4, '0')}`);
+    return load;
+  }
+
+  // ------------------------------------------------------- virtual drive traps
+  setVirtualDisk(d, name = ''){
+    this.vdisk = d; this.vdiskName = name;
+    this.updateTraps();
+  }
+
+  updateTraps(){
+    this.trapMap.clear();
+    this.trapAt.fill(0);
+    const fastDrive = !this.drive.enabled;
+    if (fastDrive) {
+      this.trapMap.set(0xf4a5, () => this.trapLoad());
+      this.trapMap.set(0xf5ed, () => this.trapSave());
+      // drive 8 on the serial bus: the KERNAL's TALK/LISTEN/SECOND/TKSA/CIOUT/ACPTR/UNTLK/UNLSN
+      // are answered by the virtual drive (vdrive.ts), so OPEN, GET#, INPUT#, PRINT#, CLOSE and the
+      // command channel all work through the KERNAL's own code. Other devices go out on the bus.
+      const bus = (fn) => () => { if (!this.vdrive.busy) return false; fn(); this.cpu.fc = 0; this.rts(); return true; };
+      const address = (talk) => () => {
+        if ((this.cpu.a & 0x1f) !== 8 || !this.vdisk) { if (this.vdrive.busy) { if (talk) this.vdrive.untalk(); else this.vdrive.unlisten(); } return false; }
+        if (talk) this.vdrive.talk(); else this.vdrive.listen();
+        this.cpu.fc = 0; this.rts(); return true;
+      };
+      this.trapMap.set(0xed09, address(true));
+      this.trapMap.set(0xed0c, address(false));
+      this.trapMap.set(0xedb9, bus(() => this.vdrive.second(this.cpu.a)));
+      this.trapMap.set(0xedc7, bus(() => this.vdrive.tksa(this.cpu.a)));
+      this.trapMap.set(0xeddd, bus(() => this.vdrive.ciout(this.cpu.a)));
+      this.trapMap.set(0xedef, bus(() => this.vdrive.untalk()));
+      this.trapMap.set(0xedfe, bus(() => this.vdrive.unlisten()));
+      this.trapMap.set(0xee13, bus(() => {
+        const [b, st] = this.vdrive.acptr();
+        const cpu = this.cpu;
+        cpu.a = b; cpu.fz = b === 0 ? 1 : 0; cpu.fn = b & 0x80 ? 1 : 0;
+        this.ram[0x90] |= st;
+      }));
+    }
+    for (const a of this.trapMap.keys()) this.trapAt[a] = 1;
+  }
+
+  rts(){
+    const cpu = this.cpu;
+    cpu.s = (cpu.s + 1) & 0xff;
+    let a = this.ram[0x100 | cpu.s];
+    cpu.s = (cpu.s + 1) & 0xff;
+    a |= this.ram[0x100 | cpu.s] << 8;
+    cpu.pc = (a + 1) & 0xffff;
+  }
+
+  fileName(){
+    const len = this.ram[0xb7];
+    const ptr = this.ram[0xbb] | (this.ram[0xbc] << 8);
+    const out = new Uint8Array(len);
+    for (let i = 0; i < len; i++) out[i] = this.peek((ptr + i) & 0xffff);
+    return out;
+  }
+
+  /** the fast virtual drive's DOS (files, the command channel, its message) */
+  vdrive = new VirtualDrive();
+
+  trapLoad(){
+    const dev = this.ram[0xba];
+    if (dev < 8) return false;
+    const cpu = this.cpu;
+    const verify = cpu.a !== 0;
+    this.ram[0x93] = cpu.a;
+    this.ram[0x90] = 0;
+    if (dev !== 8 || !this.vdisk) {
+      this.ram[0x90] = 0x80;
+      cpu.a = 5; cpu.fc = 1; this.rts(); return true; // DEVICE NOT PRESENT
+    }
+    let name = this.fileName();
+    // strip "0:" drive prefix
+    if (name.length > 2 && name[1] === 0x3a) name = name.subarray(2);
+    let data= null;
+    if (name.length === 1 && name[0] === 0x24) data = this.vdisk.directoryListing();
+    else {
+      const e = this.vdisk.find(name);
+      if (e) data = this.vdisk.readChain(e.track, e.sector);
+    }
+    if (!data || data.length < 2) {
+      this.vdrive.setStatus('62,FILE NOT FOUND,00,00');
+      cpu.a = 4; cpu.fc = 1; this.rts(); return true; // FILE NOT FOUND
+    }
+    this.vdrive.setStatus('00, OK,00,00');
+    const sa = this.ram[0xb9];
+    let addr = sa === 0 ? (this.ram[0xc3] | (this.ram[0xc4] << 8)) : (data[0] | (data[1] << 8));
+    if (name.length === 1 && name[0] === 0x24 && sa === 0) addr = this.ram[0x2b] | (this.ram[0x2c] << 8);
+    for (let i = 2; i < data.length; i++) {
+      if (verify) { if (this.ram[addr] !== data[i]) this.ram[0x90] |= 0x10; }
+      else this.ram[addr] = data[i];
+      addr = (addr + 1) & 0xffff;
+    }
+    if (!verify) this.memoryWatcher?.onRamLoaded((addr - (data.length - 2)) & 0xffff, data.length - 2);
+    this.ram[0x90] |= 0x40;
+    this.ram[0xae] = addr & 0xff; this.ram[0xaf] = addr >> 8;
+    cpu.x = addr & 0xff; cpu.y = addr >> 8;
+    cpu.fc = 0; cpu.a = 0;
+    this.rts();
+    this.onLog(`Fast-loaded "${Array.from(name).map((c) => String.fromCharCode(c)).join('')}"`);
+    return true;
+  }
+
+  trapSave(){
+    const dev = this.ram[0xba];
+    if (dev < 8) return false;
+    const cpu = this.cpu;
+    if (dev !== 8 || !this.vdisk) { cpu.a = 5; cpu.fc = 1; this.rts(); return true; }
+    let name = this.fileName();
+    if (name.length > 2 && name[1] === 0x3a) name = name.subarray(2);
+    if (name.length && name[0] === 0x40) name = name.subarray(1); // @ replace
+    if (name.length > 1 && name[0] === 0x3a) name = name.subarray(1);
+    // a 1541 refuses * and ? in a name to write (33, SYNTAX ERROR): nothing is saved
+    if (name.some((b) => b === 0x2a || b === 0x3f)) {
+      this.vdrive.setStatus('33,SYNTAX ERROR,00,00');
+      cpu.fc = 0; cpu.a = 0; this.ram[0x90] = 0; this.rts();
+      return true;
+    }
+    const start = this.ram[0xc1] | (this.ram[0xc2] << 8);
+    const end = this.ram[0xae] | (this.ram[0xaf] << 8);
+    const len = (end - start) & 0xffff;
+    const data = new Uint8Array(len + 2);
+    data[0] = start & 0xff; data[1] = start >> 8;
+    for (let i = 0; i < len; i++) data[i + 2] = this.peek((start + i) & 0xffff);
+    const err = this.vdisk.writeFile(name, data);
+    this.vdrive.setStatus(err ? '72,DISK FULL,00,00' : '00, OK,00,00');
+    cpu.fc = err ? 1 : 0; cpu.a = err ? 0x1c : 0;
+    this.ram[0x90] = 0;
+    this.vdiskDirty = !err;
+    this.rts();
+    return true;
+  }
+  vdiskDirty = false;
+
+  // --------------------------------------------------------------- media
+  insertDisk(data, name){
+    const isG64 = String.fromCharCode(...data.subarray(0, 8)) === 'GCR-1541';
+    this.drive.insertDisk(data, name);
+    this.vdisk = isG64 ? null : new D64(data.slice());
+    this.vdiskName = name;
+    this.vdiskDirty = false;
+    this.updateTraps();
+  }
+  ejectDisk(){
+    this.drive.ejectDisk();
+    this.vdisk = null; this.vdiskName = '';
+  }
+  /** Current disk image contents (from the true drive if enabled). */
+  currentDiskImage(){
+    if (this.drive.enabled && this.drive.disk) return this.drive.exportD64();
+    return this.vdisk?.data ?? null;
+  }
+
+  pressRestore(down){ this.setNmi(2, down); }
+
+  /** Warp helpers: skip audio generation and (optionally) pixel output. */
+  setFastForward(on, render = true){
+    this.sid.fastForward = on;
+    if (this.sid2) this.sid2.fastForward = on;
+    this.sampler.fastForward = on;
+    this.vic.skipRender = on && !render;
+  }
+
+  /** Pull samples from the SID(s), mixing stereo when a second SID is present, and the Ultimate Audio channels. */
+  takeAudio(){
+    this.syncSid();
+    const a = this.sid.takeSamples();
+    let left = a, right = a;
+    if (this.sid2) {
+      const b = this.sid2.takeSamples();
+      const n = Math.min(a.length, b.length);
+      left = a.subarray(0, n); right = b.subarray(0, n);
+    }
+    if (this.config.ultimateAudio) {
+      if (left === right) right = left.slice();
+      this.sampler.mixInto(left, right, left.length);
+    }
+    return { left, right };
+  }
+
+  // ---------------------------------------------------------------- state
+  saveState(){
+    const state = {
+      version: 1,
+      config: { ...this.config },
+      ram: this.ram.slice(), colorRam: this.colorRam.slice(),
+      cpu: this.cpu.getState(), cpuPortDir: this.cpuPortDir, cpuPortData: this.cpuPortData,
+      cycles: this.cycles,
+      vic: this.vic.saveState(), sid: this.sid.saveState(), sid2: this.sid2?.saveState(),
+      cia1: this.cia1.saveState(), cia2: this.cia2.saveState(),
+      drive: this.drive.enabled ? this.drive.saveState() : null,
+      reu: this.reu ? { pages: this.reu.savePages() } : null,
+      cart: this.cart ? this.cart.saveState() : null,
+      tape: this.tape.saveState(),
+      iec: { ...this.iec },
+      turboRegs: { mhz: this.regMhz, badlines: this.regBadlines, on: this.regTurboOn },
+      palette: this.uci.palette ? this.uci.palette.slice() : null,
+      sampler: this.config.ultimateAudio ? this.sampler.saveState() : null,
+      vdrive: this.vdrive.saveState(),
+    };
+    this.memoryWatcher?.onStateSaved(state);
+    return state;
+  }
+
+  loadState(s){
+    this.memoryWatcher?.onStateLoaded(s);
+    this.applyConfig(s.config);
+    this.ram.set(s.ram); this.colorRam.set(s.colorRam);
+    this.cpu.setState(s.cpu); this.cpuPortDir = s.cpuPortDir; this.cpuPortData = s.cpuPortData;
+    this.cycles = s.cycles;
+    this.vic.loadState(s.vic);
+    this.sid.loadState(s.sid); this.sid.lastClock = this.cycles;
+    if (s.sid2 && this.sid2) { this.sid2.loadState(s.sid2); this.sid2.lastClock = this.cycles; }
+    this.cpu.irqLines = 0; this.cpu.nmiLines = 0; this.linesChanged = true;
+    this.cia1.loadState(s.cia1); this.cia2.loadState(s.cia2);
+    this.cia2.ports.writeA(this.cia2.portAOut());
+    if (s.drive) { this.drive.loadState(s.drive); this.driveTarget = this.drive.clock; }
+    if (s.reu && this.reu) this.reu.loadPages(s.reu.pages ?? s.reu.ram);
+    if (s.sampler) this.sampler.loadState(s.sampler); else this.sampler.reset();
+    this.vdrive.loadState(s.vdrive);
+    this.sampler.lastClock = this.cycles;
+    if (s.cart && this.cart) { this.cart.loadState(s.cart); if (this.cart.nmi) this.setNmi(4, true); }
+    this.freezeWait = 0; this.cpu.onVector = null;
+    this.tape.loadState(s.tape);
+    Object.assign(this.iec, s.iec);
+    const t = s.turboRegs ?? { mhz: -1, badlines: null, on: true };
+    this.regMhz = t.mhz; this.regBadlines = t.badlines; this.regTurboOn = t.on;
+    // the runtime palette (Ultimate SET_PALETTE or the palette editor); older snapshots have none
+    if ('palette' in s) this.uci.setPalette(s.palette ? Array.from(s.palette ) : null);
+    this.applySpeed();
+    this.updateMap();
+  }
+}
+
+function inRange(a, s, e){
+  return s <= e ? a >= s && a <= e : a >= s || a <= e;
+}
+
+function decayHeat(...arrs){
+  for (const arr of arrs) for (let i = 0; i < arr.length; i++) { const v = arr[i]; if (v) arr[i] = v > 8 ? v - 8 : 0; }
+}
+
+export { asciiToPetscii };
+
+/** Where a debug start jumps: an address, or 'auto' (the BASIC SYS target, else the load address). */
+
+
+/** The address in a BASIC upstart's first line (10 SYS 2061, SYS(4096)), if there is one. */
+export function basicSysTarget(prg){
+  if (prg.length < 8 || prg[0] !== 0x01 || prg[1] !== 0x08) return undefined;
+  const end = Math.min(prg.length, 6 + 80);
+  let i = 6; // skip load address, next-line link and line number
+  while (i < end && (prg[i] === 0x20 || prg[i] === 0x3a)) i++;
+  if (prg[i] !== 0x9e) return undefined; // SYS token
+  i++;
+  while (i < end && (prg[i] === 0x20 || prg[i] === 0x28)) i++;
+  let n = '';
+  while (i < end && prg[i] >= 0x30 && prg[i] <= 0x39) n += String.fromCharCode(prg[i++]);
+  const v = parseInt(n, 10);
+  return n && v <= 0xffff ? v : undefined;
+}
